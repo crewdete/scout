@@ -1,8 +1,9 @@
 # Scout — Project Constitution & Backend Specification
 
-**Status:** Phase 01 — Definition only. No implementation exists yet.
+**Status:** Definition. Amended after Phase 02 research (user decisions D1–D11 and P3-1–P3-6). No implementation exists yet.
 **Owner:** Repository owner (the "user").
-**Scope of this document:** The backend, autonomous agent, data, scheduling, APIs and delivery infrastructure of Scout. The frontend is out of scope and is developed separately.
+**Scope of this document:** The backend, autonomous agent, data, scheduling, APIs and in-app delivery infrastructure of Scout. The frontend is out of scope and is developed separately.
+**Companion document:** [`SCOUT_SOURCE_RESEARCH.md`](./SCOUT_SOURCE_RESEARCH.md) (source findings and approved sources).
 **Last updated:** 2026-12-01
 
 > This document is the source of truth for *what* Scout must do and *how it must behave*. It deliberately avoids committing to specific languages, frameworks, databases, hosting providers, or third-party services. Those choices belong to later phases and must be justified against the requirements below.
@@ -23,7 +24,7 @@ Scout MUST:
 2. Analyze listings, including their available information and photos.
 3. Eliminate listings that violate the user's non-negotiable criteria.
 4. Rank qualifying apartments by the user's personal preferences.
-5. Send the user only worthwhile discoveries.
+5. Deliver only worthwhile discoveries, inside the Scout conversation.
 6. Maintain a record of listings it has already shown the user.
 7. Learn from the user's feedback and conversations.
 8. Adapt future searches and rankings as preferences evolve.
@@ -36,7 +37,7 @@ Scout MUST:
 
 | Area | Owner |
 |---|---|
-| Backend, agent logic, discovery, data collection, filtering, scoring, persistent memory, scheduled tasks, APIs, message delivery infrastructure | **Claude Code (this repository)** |
+| Backend, agent logic, discovery, data collection, filtering, scoring, persistent memory, scheduled tasks, APIs, in-app conversation and delivery infrastructure | **Claude Code (this repository)** |
 | Frontend, chat interface, UX, visual design, client-side interaction | **Regular Claude (separate project)** |
 
 Rules for this project:
@@ -48,7 +49,14 @@ Rules for this project:
 
 ### Explicit exclusions
 
-- **WhatsApp is excluded** from this project entirely (no integration, no delivery channel, no dependency).
+- **Scout communicates with the user only through its own dedicated chat frontend** (see §6). Excluded entirely, as delivery channels, input channels and dependencies:
+  - email (sending, receiving, or parsing alert emails; no dedicated inbox);
+  - WhatsApp;
+  - Telegram;
+  - SMS;
+  - any other external messaging or chat application.
+- **Email alerts from rental platforms are not a discovery channel** (decisions D1, D2).
+- Optional device notifications (OS or browser push) are allowed **only** as a content-free nudge (§6.4). They are not a communication channel.
 
 ---
 
@@ -94,8 +102,11 @@ Requirements:
 ### 4.2 Financial Limits
 
 - **Maximum total monthly package: R$ 6,000** (absolute ceiling, not a target).
-- Total = **Aluguel (rent) + Condomínio + IPTU** (IPTU normalized to a monthly amount when listed annually or in installments — the normalization method MUST be recorded).
+- Total = **Aluguel (rent) + Condomínio + IPTU + every mandatory recurring rental charge**, including **mandatory fire insurance (seguro incêndio)** and **mandatory service or platform fees (e.g. taxa de serviço)** (decision D9, 2026-12-01).
+  - IPTU and any annual or instalment-based charge are normalized to a monthly amount; the normalization method MUST be recorded.
+  - Optional charges that the tenant can decline are not included, but MUST be recorded as optional, with their source.
 - Excludes personal utilities (electricity, water, gas, internet).
+- If a source does not state whether mandatory charges (insurance, fees) apply, the total is **unknown**, not passing (§5.3).
 - Scout MUST NOT recommend any listing whose total exceeds R$ 6,000.
 - If any of the three components is missing or unclear, Scout MUST NOT assume the listing is within budget. It MUST flag the missing item and attempt verification where possible (e.g., other sources for the same unit).
 - Rounding/near-ceiling cases are not tolerated: R$ 6,001 fails.
@@ -149,13 +160,13 @@ This describes required behavior, not implementation.
 
 ### 5.1 Stages
 
-1. **Collect** — retrieve candidate listings from configured sources (§10 for failure handling).
+1. **Collect** — retrieve candidate listings from approved sources under the source-access policy (§10A), and take in listings the user submits through the chat (§7.6). See §10 for failure handling.
 2. **Normalize** — map each listing to a common schema; keep raw source data for audit.
 3. **Deduplicate & reconcile** — match against history and across sources (§8).
 4. **Evaluate hard constraints** — each constraint yields `pass` / `fail` / `unknown`, with evidence.
 5. **Score** — rank qualifying listings by location quality, soft preferences, learned preferences, and active temporary instructions.
-6. **Curate** — select up to 5 listings that clear a quality bar; never fill to quota.
-7. **Deliver** — publish the batch to the delivery channel consumed by the frontend (§6).
+6. **Curate** — select up to 5 **Qualified** listings that clear a quality bar, and separately any **Needs verification** listings (§5.3); never fill to quota.
+7. **Deliver** — write the batch to persistent backend storage as part of the user's Scout conversation (§6).
 8. **Record** — store run results, decisions, explanations, and failures.
 
 ### 5.2 Use of photos
@@ -164,10 +175,23 @@ This describes required behavior, not implementation.
 - Photo-based judgments are **assessments**, not facts, and MUST be stored with a confidence level and presented as such.
 - Scout MUST only display photos that actually come from the listing (no stock or generated images).
 
-### 5.3 Handling "unknown"
+### 5.3 Qualified vs. Needs verification (decision D3)
 
-- A listing with any hard constraint = `fail` is rejected (reason stored).
-- A listing with a hard constraint = `unknown` is **not** a normal recommendation. Default policy until the user decides otherwise (see Q-P1): hold it as *needs verification*, attempt verification, and only surface it if it is otherwise exceptional, clearly labeled with the missing information. Budget-unknown listings MUST always carry an explicit flag.
+Every evaluated listing falls into exactly one outcome:
+
+| Outcome | Condition | Delivered? |
+|---|---|---|
+| **Rejected** | Any hard constraint = `fail` | No (reason stored; explainable on request) |
+| **Qualified** | **Every** hard constraint = `pass`, based on verified data | Yes, in the **Qualified** category (max 5 per batch) |
+| **Needs verification** | No hard constraint fails, but **one or more = `unknown`** | Optionally, in a separate **Needs verification** category |
+
+Rules:
+- A Needs-verification listing MUST NOT be presented, counted, labeled, or styled as a qualified match.
+  - It MUST list exactly which requirements are unknown and why.
+  - It MUST NOT count toward the 5-listing Qualified limit.
+- Only listings that are otherwise strong SHOULD be surfaced as Needs verification. Weak listings are not surfaced just because they are unknown.
+- A Needs-verification listing moves to Qualified only when the missing data is verified: by a permitted source, or by information the user provides in the chat. The change and its evidence are recorded.
+- An unknown budget component (including unknown mandatory charges, §4.2) always places the listing in Needs verification, never Qualified.
 
 ### 5.4 Explanations
 
@@ -179,29 +203,53 @@ For every evaluated listing Scout MUST be able to produce:
 
 ---
 
-## 6. Schedule & Notifications
+## 6. Schedule & In-App Delivery (chat-only communication)
+
+### 6.0 The single communication channel
+
+Scout's primary experience is **one persistent, interactive conversation** inside Scout's own frontend.
+- Every user-facing artifact lives in that conversation, or is directly reachable from it: discoveries, apartment cards, run summaries, Scout's answers, feedback, preference updates, and the history of earlier searches.
+- **Email, WhatsApp, Telegram, SMS and any other external messaging are prohibited** (§2).
 
 ### 6.1 Schedule
 
 - Two scheduled searches daily: **08:00** and **16:00**, timezone **America/Sao_Paulo** (Rio de Janeiro local time).
-- Schedules MUST run independently of the user's personal computer (requires a hosted, always-available runtime — chosen in a later phase).
+- Schedules MUST run independently of the user's personal computer (requires a hosted, always-available runtime, chosen in a later phase).
 - Missed runs (downtime) SHOULD be detected and recorded; catch-up policy is an open question (Q-O2).
 - Runs MUST be idempotent with respect to delivery: a retried run must not deliver the same discovery twice.
 
 ### 6.2 Batches
 
-- Each batch contains **up to 5** apartments.
-- Never add mediocre listings to fill a batch. One qualifying listing → send one. None → send no discoveries (a run summary/status MAY still be recorded and exposed; whether to notify the user of an empty run is Q-O3).
+- Each batch has two clearly separated categories (§5.3):
+  - **Qualified**: up to **5** apartments.
+  - **Needs verification**: zero or more, never counted toward the 5.
+- Never add mediocre listings to fill a batch. One qualifying listing → deliver one. None → deliver no discoveries.
+- Every scheduled run posts a short **run summary** to the conversation. It covers sources checked, sources that failed or were blocked, and the counts of qualified, needs-verification and rejected listings. "Nothing new" is a valid summary. Whether quiet runs should be collapsed is a frontend concern.
 
-### 6.3 Listing message content
+### 6.3 Persistence and catch-up
 
-Each delivered listing includes, **whenever available** (and marks each field verified / estimated / unknown):
+- Scheduled discoveries are written to **persistent backend storage** as messages in the user's conversation (with references to apartment cards) **at run time**, whether or not the user is online.
+- The frontend MUST be able to retrieve **everything since its last-seen position** (resume cursor / unread query), so missed discoveries are always available when the user returns.
+- The full history (past discoveries, cards, conversations, feedback, preference changes) remains retrievable indefinitely, subject to a retention policy decided later.
+- Each card's status (new, seen, saved, rejected, discussed) is stored server-side.
+- A live update stream to an open frontend MAY be offered as a convenience. **The stored conversation is the source of truth**; nothing is delivered only through the live stream.
+
+### 6.4 Optional device notifications
+
+- MAY be added later to say only that something is waiting, e.g. *"Scout has 2 new discoveries."*
+- MUST NOT contain listing details, photos, prices, addresses, or conversation content.
+- Tapping one opens the Scout frontend. They are not a communication channel, and Scout MUST work fully without them.
+
+### 6.5 Apartment card content
+
+Each delivered listing card includes, **whenever available** (and marks each field verified / estimated / unknown):
 
 - Listing photos (preferably 2–4)
 - Rent (aluguel)
 - Condomínio
 - IPTU (and its normalization to monthly)
-- Total monthly cost
+- Mandatory recurring charges (e.g. fire insurance, service fee), or "unknown"
+- Total monthly cost (per §4.2), stating whether it is complete or partial
 - Area (m²)
 - Bedroom count
 - Floor
@@ -212,9 +260,12 @@ Each delivered listing includes, **whenever available** (and marks each field ve
 - Original listing website
 - Direct listing URL
 - Concise explanation of why Scout selected it
+- Category: **Qualified** or **Needs verification** (with the list of unknown requirements)
 - Important uncertainties or missing information
+- Responsible agency/broker and CRECI, when known
+- Provenance: discovered by Scout (which source) or submitted by the user
 
-The delivery payload MUST be suitable for consumption on a mobile device (e.g., reasonable payload sizes, image URLs/variants suitable for mobile). Presentation itself is the frontend's responsibility.
+The payload MUST be suitable for consumption on a mobile device (reasonable payload sizes, image URLs suitable for mobile). Presentation itself is the frontend's responsibility.
 
 ---
 
@@ -262,7 +313,26 @@ Scout MUST accept feedback both:
 - **Listing-scoped** — tied to a specific listing (like, dislike, saved/interested, rejected, comments on specific features).
 - **General** — conversational statements not tied to a listing.
 
-### 7.5 Introspection
+### 7.5 Where feedback happens
+
+All feedback and conversation happen **in the Scout chat**: replies to Scout messages, actions on apartment cards (save, reject, ask), and free-form messages. Scout confirms each persistent preference change in the conversation (what changed, the layer it belongs to, and the effective date).
+
+### 7.6 User-submitted listings (decisions D1, P3-1)
+
+The user can submit a listing found anywhere, e.g. on QuintoAndar, ZAP, Viva Real or Imovelweb, directly in the chat, as:
+- a link;
+- pasted listing text;
+- screenshots or photos (image uploads);
+- free-form notes ("rent 4.200, condo 900, accepts pets").
+
+Rules:
+- Scout MUST analyse submissions from their content: text extraction and image understanding of screenshots. It then runs the normal pipeline: normalize, merge duplicates, check hard constraints, score, explain.
+- Scout MUST NOT automatically open, fetch or scrape the submitted link if that platform prohibits automated collection, or if its permission status is unclear (§10A). The link is stored verbatim as the original URL.
+- Fields not present in the submission are **unknown**. The listing goes to Needs verification unless every hard requirement is verified (§5.3). Scout states what is missing and the user can supply it in the chat.
+- Provenance is recorded as "submitted by user" with a timestamp, plus which fields came from text, from screenshots, or from the user's own statements.
+- Submissions are merged with any matching apartment Scout already knows about (§8). They are never treated as new discoveries if already seen.
+
+### 7.7 Introspection
 
 Scout MUST be able to explain, on request:
 
@@ -298,7 +368,8 @@ At minimum: `discovered`, `rejected_by_rules`, `needs_verification`, `qualified_
 
 Entities the backend will need; fields and storage are decided later.
 
-- **Source** — a website/portal; access status, last success/failure.
+- **Source** (source registry) — a website, portal or the user; access mode (`permitted_crawl`, `user_submitted`, `partner`), recorded permission basis, robots.txt and terms snapshots with dates, rate limit, client identity, status (active / suspended / prohibited), last success or failure and its reason (§10A).
+- **UserSubmission** — a listing submitted in the chat: link, pasted text, uploaded images, notes, and the extracted fields with their provenance.
 - **SearchRun** — scheduled or manual run; start/end, sources attempted, per-source outcome, counts, errors.
 - **RawListing** — as retrieved from one source, unmodified, with retrieval timestamp and URL.
 - **Apartment** — the canonical real-world unit, linking one or more RawListings (dedup target).
@@ -306,11 +377,12 @@ Entities the backend will need; fields and storage are decided later.
 - **Attribute evaluation** — value + provenance (verified/estimated/unknown) + confidence + evidence.
 - **ConstraintEvaluation** — per hard constraint: pass/fail/unknown + evidence.
 - **Score / Explanation** — score breakdown by contributing factors.
-- **Batch / Delivery** — what was sent, when, delivery status.
+- **Batch / Delivery** — what was delivered to the conversation, when, and in which category (Qualified / Needs verification), plus the run summary.
+- **Card status** — per apartment, per user: new / seen / saved / rejected / discussed.
 - **Feedback** — listing-scoped or general, raw text + structured interpretation.
 - **Preference** — one entry in one of the five layers, with history.
 - **PreferenceChange** — audit log of changes (before/after/effective date/cause).
-- **Conversation / Message** — chat history between user and Scout.
+- **Conversation / Message** — the single persistent chat history between user and Scout, including Scout-originated messages (discovery batches, run summaries) and user messages (text, images, card actions); resumable by cursor.
 - **Location reference data** — curated street/area classifications and beach geometry, each with source and date.
 
 ---
@@ -320,9 +392,30 @@ Entities the backend will need; fields and storage are decided later.
 - Handle unavailable or blocking websites gracefully: record the failure, continue with other sources, never fake coverage.
 - Do not circumvent access restrictions (see §3.6).
 - Every run records which sources succeeded, failed, or were skipped, and why.
-- Search failures MUST be reportable to the user (via the API) — at minimum when they meaningfully affect coverage.
+- Search failures MUST be reported to the user **in the Scout conversation** (run summary, §6.2), at minimum when they meaningfully affect coverage.
 - Data and learned preferences persist across restarts and deployments; backups are expected (approach decided later).
 - Scheduled jobs are observable (last run, next run, outcome).
+
+---
+
+## 10A. Source Access Policy (adopted after Phase 02)
+
+1. **Registry first.** Scout may collect only from sources listed in the source registry with a recorded **permission basis**. Examples: "robots.txt allows; published policy has no prohibition; reviewed on date X"; "written permission from the company"; "submitted by the user".
+2. **Prohibited or unclear means no automated access.** Scout MUST NOT automatically open, fetch or scrape pages from any platform that:
+   - prohibits automated collection in its terms; or
+   - blocks automated clients (bot walls, CAPTCHAs, server refusals); or
+   - disallows Scout's kind of agent in robots.txt (including AI-agent-specific disallow rules); or
+   - has unclear permission status.
+
+   This applies to listings the user submits as well (decision P3-1).
+3. **No private APIs.** Scout MUST NOT call undocumented or private back-end APIs of a website without written permission, even if the public pages use them.
+4. **Honest identity, low rate.** Permitted collection uses a truthful client identity, respects robots.txt (including crawl-delay), and keeps volume minimal: scheduled runs only, few pages.
+5. **Change detection.** Robots.txt and terms are re-checked periodically. Any change, block or refusal **suspends the source automatically** and is reported in the conversation.
+6. **QuintoAndar** is used **only** through information and links the user provides in the chat (decision D1). Scout performs no automated access and ingests no alert emails.
+7. **No external contact.** Scout and its developers do not contact companies, request permissions or send external requests without the user's explicit approval (decision D5).
+8. **Legal review before production.** Production collection from any website requires a legal review first (decision D10).
+9. **Personal data minimization.** Scout stores the agency's business identity (name, CRECI), but not personal contact data of brokers or owners beyond what the user chooses to keep.
+10. **Current approved candidate:** Lucrum Imobiliária is the only approved automatic-source candidate (decision P3-2), subject to item 8. Lopes is documented as a possible future source and is not to be integrated (P3-3). See `SCOUT_SOURCE_RESEARCH.md`.
 
 ---
 
@@ -332,29 +425,36 @@ The backend MUST expose a clean, documented interface so a separately built fron
 
 | # | Capability |
 |---|---|
-| F1 | Receive new apartment discoveries (including near-real-time notification of new batches) |
+| F1 | Receive new apartment discoveries as messages in the conversation, in separate **Qualified** and **Needs verification** categories |
 | F2 | Display listing information and photos (backend provides data + photo URLs) |
 | F3 | Open original listing URLs (backend provides them) |
-| F4 | Send chat messages to Scout |
+| F4 | Send chat messages to Scout, including **image uploads** (screenshots) and pasted listing text |
 | F5 | Receive Scout's responses |
-| F6 | Send feedback about specific listings |
+| F6 | Send feedback and actions on specific listings (save, reject, ask, discuss) |
 | F7 | Read the current preference profile |
 | F8 | See updates to learned preferences (change history) |
-| F9 | Retrieve previously sent listings and their status |
+| F9 | Retrieve previously delivered listings and their status |
+| F10 | **Catch up**: retrieve everything since the last-seen position (missed discoveries, run summaries, messages) |
+| F11 | Browse the full conversation history and earlier searches (paginated) |
+| F12 | Submit a listing found elsewhere (link, text and/or screenshots) for Scout to analyse (§7.6) |
+| F13 | Optional: subscribe to a live update stream while open |
+| F14 | Optional: register for content-free device notifications (§6.4) |
 
 Additional backend obligations:
 
 - The interface MUST be versioned and documented (machine-readable contract preferred).
-- The interface MUST be authenticated — this is personal data for a single user.
-- The transport for push-style delivery (F1, F5) is undecided (Q-A1); the contract should not assume one frontend technology.
-- All listing fields delivered to the frontend carry provenance flags (verified / estimated / unknown).
+- The interface MUST be authenticated; this is personal data for a single user.
+- **Persistent storage is the source of truth** for all delivery. Any live or push mechanism is optional and additive (§6.3). The exact transport is decided in Phase 03 (Q-A1), and the contract should not assume one frontend technology.
+- All listing fields delivered to the frontend carry provenance flags (verified / estimated / unknown) and the listing's origin (discovered vs. user-submitted).
+- No backend interface sends anything to email, WhatsApp, Telegram, SMS or other external messaging services.
 
 ---
 
 ## 12. Non-Goals (for the whole project unless revised)
 
 - Building any frontend, UI, or visual design.
-- WhatsApp integration.
+- Email, WhatsApp, Telegram, SMS or any other external messaging integration (outbound or inbound), including email-alert ingestion.
+- Automated access to platforms that prohibit it or whose permission is unclear (§10A).
 - Contacting landlords/agents, scheduling visits, or applying for rentals on the user's behalf.
 - Multi-user / multi-tenant support.
 - Searching outside Copacabana, Rio de Janeiro.
@@ -366,18 +466,21 @@ Additional backend obligations:
 
 The system is not considered correct unless:
 
-1. No delivered listing has a known total > R$ 6,000.
-2. No delivered listing has an unflagged unknown budget component.
+1. No delivered listing has a known total > R$ 6,000 (total per §4.2, including mandatory recurring charges).
+2. No listing with any unknown hard requirement, including an unknown budget component, is presented as Qualified. Such listings appear only in **Needs verification**, with the unknowns listed.
 3. No delivered listing has a hard-constraint `fail`.
-4. No apartment is delivered twice as a "new discovery", including across sources.
-5. Batches never exceed 5 and are never padded.
+4. No apartment is delivered twice as a "new discovery", including across sources and user submissions.
+5. The Qualified category never exceeds 5 per batch and is never padded.
 6. Every delivered listing has its original URL and source.
 7. Every delivered field is labeled verified / estimated / unknown.
 8. Every delivered/rejected listing has a retrievable explanation.
 9. Hard constraints never change without an explicit, logged user instruction.
 10. Runs execute at 08:00 and 16:00 America/Sao_Paulo without the user's computer.
-11. Source failures are recorded; no source is reported as checked unless it was.
+11. Source failures are recorded and reported in the conversation; no source is reported as checked unless it was.
 12. All state survives restart and redeployment.
+13. All discoveries, cards, run summaries, feedback and preference updates are stored server-side and retrievable by the frontend after any period offline (catch-up works).
+14. No user-facing content is sent through email, WhatsApp, Telegram, SMS or any external messaging service; device notifications, if any, carry no listing content.
+15. No automated request is made to a source without a permitting registry entry (§10A); user-submitted links to such sources are never fetched automatically.
 
 ---
 
@@ -388,19 +491,19 @@ The system is not considered correct unless:
 - **Q-C2** How should "large bedroom" and "large living room" be measured? (Minimum m² per room when stated? Photo-based judgment? Ratio of total area?)
 - **Q-C3** Which parts of Copacabana count as "privileged/desirable"? A user-curated allowlist/denylist of streets or segments (e.g., by *Posto*, by block, beach-front vs. inner streets) would be far more reliable than inference. Does Leme count?
 - **Q-C4** How is "< 5-minute walk" operationalized? (e.g., walking-route distance ≤ ~400 m to the nearest beach access point, computed by which method?)
-- **Q-C5** Is *fiança*/insurance, *seguro incêndio*, or other recurring fees part of the R$ 6,000 package?
+- ~~**Q-C5**~~ **Resolved (D9):** mandatory recurring rental charges, including mandatory fire insurance and service fees, are included (§4.2).
 - **Q-C6** "Semi-furnished": precisely which items are acceptable outside the kitchen (e.g., built-in wardrobes, AC units, light fixtures)?
 - **Q-C7** What does "ugly marble" mean concretely — all marble, or specific dated styles/colors?
 
 ### Policy decisions
-- **Q-P1** Should listings with unknown hard-constraint values (especially budget or pets) ever be sent, and if so, in a separate clearly labeled category?
+- ~~**Q-P1**~~ **Resolved (D3):** yes, only in a separate Needs verification category, never as Qualified (§5.3).
 - **Q-D2** Should price drops or material changes on previously rejected/sent listings be surfaced again?
 - **Q-L2** Can a temporary instruction relax a hard constraint for one search, or must hard constraints always win?
-- **Q-O3** Should the user be notified when a run finds nothing, or when sources fail?
+- ~~**Q-O3**~~ **Resolved:** every run posts a summary in the conversation (§6.2). Device notifications are optional and content-free (§6.4).
 
 ### Sources & legality
-- **Q-S1** Which listing websites are in scope (e.g., major Brazilian portals and local agencies)? Each must be reviewed for terms of service, robots.txt, and availability of official APIs/feeds before collection is built.
-- **Q-S2** If key portals disallow automated access, what is the acceptable fallback (official APIs, partner feeds, email alerts the user subscribes to, manual submission of links)?
+- ~~**Q-S1**~~ **Resolved (Phase 02):** see `SCOUT_SOURCE_RESEARCH.md`. Lucrum is the only approved automatic-source candidate; all major portals are used only via user submissions.
+- ~~**Q-S2**~~ **Resolved (D1, D2, P3-1):** the fallback is user submissions in the chat (links, text, screenshots). No email alerts. Partnerships only with the user's explicit approval.
 - **Q-S3** Where will reliable location/safety context come from (official open data, curated user input)? What counts as "reliable evidence"?
 
 ### Technical architecture (not yet decided — deliberately)
@@ -408,9 +511,10 @@ The system is not considered correct unless:
 - **Q-T2** Persistent storage choice (relational vs. document; where photos/derived assets live; backups).
 - **Q-T3** Which LLM/vision capabilities and providers to use for photo analysis, feedback interpretation, and conversation; cost ceiling per run.
 - **Q-T4** Geocoding and walking-distance provider (and its licensing/cost).
-- **Q-A1** Frontend communication model: REST + push (SSE/WebSocket/web push) vs. other; needs coordination with the frontend project.
+- **Q-A1** Frontend communication transport (request/response + optional live stream; the specific technology). Constraint now fixed: persistent storage plus a catch-up API is mandatory, and live push is optional (§6.3). Needs coordination with the frontend project.
+- **Q-T5** Image analysis of user-submitted screenshots (extraction accuracy, provenance marking, storage and retention of uploaded images).
 - **Q-A2** Authentication approach for a single-user system.
-- **Q-O1** Observability/alerting for failed runs.
+- **Q-O1** Operational observability for failed runs (system-health monitoring for the operator; user-facing failures are reported in the conversation, §6.2).
 - **Q-O2** Catch-up policy for missed scheduled runs.
 - **Q-B1** Budget for hosting and third-party APIs.
 
@@ -418,7 +522,9 @@ The system is not considered correct unless:
 
 ## 15. Phase Discipline
 
-- **Phase 01 (this document):** definition only. No code, no dependencies, no deployment, no accounts or credentials.
+- **Phase 01:** definition only. No code, no dependencies, no deployment, no accounts or credentials.
+- **Phase 02:** source research only (`SCOUT_SOURCE_RESEARCH.md`).
+- **Production deployment** is gated on a legal review (D10).
 - Later phases MUST trace their design and implementation back to the sections of this document and update it (with dated changes) when requirements change.
 
 ## Change Log
@@ -426,3 +532,4 @@ The system is not considered correct unless:
 | Date | Change | Source |
 |---|---|---|
 | 2026-12-01 | Initial specification created (Phase 01). | User's Phase 01 project definition |
+| 2026-12-01 | Phase 02 amendments: chat-only communication with persistent in-app delivery and catch-up (§2, §6, §11); separate Qualified / Needs verification categories (§5.3); budget includes mandatory recurring charges (§4.2); user-submitted listings via chat, including screenshots (§7.6); source access policy (§10A); non-goals and acceptance criteria updated (§12, §13); Q-C5, Q-P1, Q-O3, Q-S1, Q-S2 resolved. | User decisions D1–D11, P3-1–P3-6 |
