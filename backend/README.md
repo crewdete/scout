@@ -17,9 +17,8 @@ scheduling or source connectors yet.
 | **04.1** | Project structure, configuration and secrets, PostgreSQL connectivity, migrations (required extensions), health endpoints, tests, development docs | **Done** |
 | 04.2+ | Domain schema, conversation and messages, authentication with passkeys and recovery, Claude gateway with spend cap, chat submissions, evaluation engine, preferences, scheduled discovery, Lucrum connector (fixtures only, disabled), location data and pedestrian routing (04.5, incl. the beach access-point list for your review), frontend API contract | Not started |
 
-Not yet in place (needs a decision or approval before it's added):
-- A CI workflow (GitHub Actions) to run these checks on every push.
-- A Dockerfile and Render service definitions. Hosting is approved, but **nothing is deployed**.
+- **CI:** a GitHub Actions workflow runs tests, lint, format and strict type checks (see "Continuous integration" below).
+- **Deferred by decision:** Dockerfile and Render service configuration. Revisited closer to production readiness; **nothing is deployed**.
 
 ## Layout
 
@@ -115,6 +114,39 @@ Secrets are handled as follows:
 - Values are held as `SecretStr`, so they never appear in `repr`, `str` or JSON dumps.
 - Real secrets belong in the hosting platform's secret store, never in the repository.
 - `.env` is git-ignored.
+
+## Dependency notes
+
+### Test client: `httpx2` instead of `httpx`
+
+The original plan (architecture §10.3) assumed `httpx` for FastAPI's test client. During Phase 04.1 it was replaced by `httpx2`. Locked versions (`uv.lock`):
+
+| Package | Locked version | Role |
+|---|---|---|
+| `fastapi` | **0.165.0** | Web framework; requires `starlette>=1.6.0` |
+| `starlette` | **1.10.0** | ASGI toolkit used by FastAPI; provides `starlette.testclient.TestClient`, which `fastapi.testclient` re-exports |
+| `httpx2` | **2.17.0** | HTTP client used by the test client (**dev dependency only**); pins `httpcore2==2.17.0` and needs `anyio>=4.10` (locked: `anyio` 4.16.0) |
+| `httpx` | **not installed** | Was planned; nothing in the dependency tree requires it any more |
+
+Why the switch:
+- **Starlette 1.10.0 prefers `httpx2`.** Its `testclient` module first tries `import httpx2 as httpx`. Only if that fails does it fall back to `httpx`, emitting `StarletteDeprecationWarning` ("Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead."). If neither is installed, it raises an error. We saw that warning with `httpx` installed, so `httpx2` is the supported path for this Starlette version.
+- **No effect at runtime.** `httpx2` is used only by tests. The running API does not import it, and Scout makes no outbound HTTP calls in this phase.
+- **Guarded by tests.** `tests/test_dependencies.py` checks that the test client really uses `httpx2`, that `httpx` is absent, and the minimum versions above. The pytest configuration also turns `StarletteDeprecationWarning` into an error, so a silent fallback can't slip in.
+
+Upgrade guidance: upgrade `fastapi`, `starlette` and `httpx2` together (`uv lock --upgrade-package fastapi --upgrade-package starlette --upgrade-package httpx2`), run the full suite, and update this table.
+
+## Continuous integration
+
+`.github/workflows/backend-ci.yml` runs on pushes and pull requests to the project branch when `backend/` or the workflow changes. It:
+1. installs the **locked** dependencies with uv (`uv sync --locked`);
+2. starts a throwaway `postgis/postgis:16-3.4` service container and runs `scripts/dev_db_setup.sh` (role, test database, extensions);
+3. runs `ruff check`, `ruff format --check`, `mypy` (strict) and `pytest`.
+
+Guarantees:
+- **No secrets:** the only credentials are for the disposable CI database.
+- **Read-only** repository permissions.
+- **No deploy, release or publish steps.**
+- **Database tests can't silently skip:** with `CI` set, a missing test database fails the run.
 
 ## Tests
 

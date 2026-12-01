@@ -38,6 +38,10 @@ asyncio_default_fixture_loop_scope = "session"
 asyncio_default_test_loop_scope = "session"
 # Network guard (architecture §10.3): tests may only reach the local database.
 addopts = "--disable-socket --allow-unix-socket --allow-hosts=127.0.0.1,localhost,::1"
+filterwarnings = [
+    # A fallback to the deprecated httpx test client must fail the suite, not just warn.
+    "error::starlette.exceptions.StarletteDeprecationWarning",
+]
 markers = [
     "db: test requires the PostgreSQL test database (SCOUT_TEST_DATABASE_URL)",
 ]

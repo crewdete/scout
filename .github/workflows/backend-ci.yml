@@ -1,0 +1,93 @@
+# Backend CI — tests, lint, format and strict type checks.
+#
+# Scope (user decision, 2026-12-01):
+# - Runs only on pushes and pull requests to the project branch.
+# - Uses a throwaway local PostGIS container and test data only.
+# - Uses NO secrets and has read-only repository permissions.
+# - NEVER deploys anything. There are no deploy, release or publish steps.
+name: backend-ci
+
+on:
+  push:
+    branches: [claude/scout-backend-definition-610wp1]
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-ci.yml"
+  pull_request:
+    branches: [claude/scout-backend-definition-610wp1]
+    paths:
+      - "backend/**"
+      - ".github/workflows/backend-ci.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: backend-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: backend
+
+    services:
+      postgres:
+        # PostgreSQL 16 + PostGIS 3.4: the extension set Scout's migrations require.
+        image: postgis/postgis:16-3.4
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: postgres # throwaway CI container credential, not a secret
+          POSTGRES_DB: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      # Local, disposable test database only. No production data or secrets.
+      SCOUT_TEST_DATABASE_URL: postgresql://scout:scout_dev@localhost:5432/scout_test
+      SCOUT_ENVIRONMENT: test
+      SCOUT_SOURCES_LIVE_FETCH_ENABLED: "false"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v6
+
+      - name: Install locked dependencies
+        run: uv sync --locked
+
+      - name: Create test role, databases and extensions
+        env:
+          PGHOST: localhost
+          PGUSER: postgres
+          PGPASSWORD: postgres
+        run: |
+          command -v psql >/dev/null || (sudo apt-get update -qq && sudo apt-get install -y -qq postgresql-client)
+          bash scripts/dev_db_setup.sh
+
+      - name: Lint (ruff)
+        run: uv run ruff check .
+
+      - name: Format check (ruff)
+        run: uv run ruff format --check .
+
+      - name: Type check (mypy --strict)
+        run: uv run mypy
+
+      - name: Tests (pytest, network-guarded)
+        run: uv run pytest -ra

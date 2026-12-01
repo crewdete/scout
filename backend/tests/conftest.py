@@ -37,6 +37,9 @@ def make_settings(database_url: str, **overrides: object) -> Settings:
 def test_database_url() -> str:
     url = os.environ.get("SCOUT_TEST_DATABASE_URL")
     if not url:
+        if os.environ.get("CI"):
+            # In CI, database tests must run; a silent skip would hide a broken setup.
+            pytest.fail("SCOUT_TEST_DATABASE_URL must be set in CI")
         pytest.skip("SCOUT_TEST_DATABASE_URL is not set; see backend/README.md")
     return url
 
