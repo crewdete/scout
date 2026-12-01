@@ -524,6 +524,7 @@ The system is not considered correct unless:
 
 - **Phase 01:** definition only. No code, no dependencies, no deployment, no accounts or credentials.
 - **Phase 02:** source research only (`SCOUT_SOURCE_RESEARCH.md`).
+- **Phase 03:** architecture and technology decisions (`SCOUT_ARCHITECTURE.md`); no implementation.
 - **Production deployment** is gated on a legal review (D10).
 - Later phases MUST trace their design and implementation back to the sections of this document and update it (with dated changes) when requirements change.
 
