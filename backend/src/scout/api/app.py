@@ -5,13 +5,21 @@ from __future__ import annotations
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 
 from scout import __version__
 from scout.api.health import router as health_router
+from scout.auth.errors import AuthError, Throttled
+from scout.auth.router import router as auth_router
+from scout.auth.secrets import RecoveryCodeHasher
+from scout.clock import Clock, SystemClock
 from scout.config import Settings, get_settings
 from scout.db import create_engine, create_sessionmaker
+
+logger = logging.getLogger("scout")
 
 
 def _configure_logging(settings: Settings) -> None:
@@ -21,7 +29,19 @@ def _configure_logging(settings: Settings) -> None:
     )
 
 
-def create_app(settings: Settings | None = None) -> FastAPI:
+async def _auth_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, AuthError)
+    headers: dict[str, str] = {}
+    body: dict[str, object] = {"error": exc.code, "message": exc.message}
+    if isinstance(exc, Throttled):
+        now = request.app.state.clock.now()
+        retry_after = max(1, int((exc.retry_at - now).total_seconds()))
+        headers["Retry-After"] = str(retry_after)
+        body["retry_at"] = exc.retry_at.astimezone(UTC).isoformat()
+    return JSONResponse(status_code=exc.status_code, content=body, headers=headers)
+
+
+def create_app(settings: Settings | None = None, *, clock: Clock | None = None) -> FastAPI:
     settings = settings or get_settings()
     _configure_logging(settings)
 
@@ -31,6 +51,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = settings
         app.state.engine = engine
         app.state.sessionmaker = create_sessionmaker(engine)
+        app.state.clock = clock or SystemClock()
+        app.state.recovery_hasher = RecoveryCodeHasher(settings)
+        if settings.dev_auth_token is not None:
+            logger.warning("Development sign-in shortcut is ENABLED (never allowed in production)")
         try:
             yield
         finally:
@@ -46,5 +70,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         redoc_url=None,
         openapi_url=None if settings.is_production else "/openapi.json",
     )
+    app.add_exception_handler(AuthError, _auth_error_handler)
     app.include_router(health_router)
+    app.include_router(auth_router)
     return app

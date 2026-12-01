@@ -69,7 +69,12 @@ def test_ready_unavailable_when_migrations_are_pending(
 
 
 def test_api_docs_disabled_in_production() -> None:
-    settings = make_settings(UNREACHABLE_DB_URL, environment=Environment.PRODUCTION)
+    settings = make_settings(
+        UNREACHABLE_DB_URL,
+        environment=Environment.PRODUCTION,
+        webauthn_rp_id="scout.example",
+        webauthn_origins=["https://scout.example"],
+    )
     for client in _client(settings):
         assert client.get("/docs").status_code == 404
         assert client.get("/openapi.json").status_code == 404

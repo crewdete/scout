@@ -20,7 +20,7 @@ def _load_extension_migration():  # type: ignore[no-untyped-def]
 
 
 def test_single_linear_migration_head() -> None:
-    assert expected_migration_heads() == {"0001_required_extensions"}
+    assert expected_migration_heads() == {"0002_auth"}
 
 
 def test_required_extensions_match_verified_render_support() -> None:
@@ -93,7 +93,7 @@ async def test_round_trip_downgrade_and_upgrade(
         migrated_db.upgrade("head")
         status = await check_database(engine)
         assert status.migrations_current is True
-        assert status.current_revisions == frozenset({"0001_required_extensions"})
+        assert status.current_revisions == frozenset({"0002_auth"})
     finally:
         await engine.dispose()
 
@@ -102,3 +102,34 @@ async def test_round_trip_downgrade_and_upgrade(
 def test_upgrade_is_idempotent(migrated_db: Migrations) -> None:
     migrated_db.upgrade("head")
     migrated_db.upgrade("head")
+
+
+@pytest.mark.db
+def test_models_and_migrations_are_in_sync(
+    migrated_db: Migrations, test_settings: Settings
+) -> None:
+    """Autogenerate must find no differences between the ORM models and the schema."""
+    from alembic.autogenerate import compare_metadata
+    from alembic.migration import MigrationContext
+
+    import scout.models  # noqa: F401
+    from scout.migrations.env_helpers import include_object
+    from scout.models.base import Base
+    from tests.conftest import run_async
+
+    async def _diff() -> list[object]:
+        engine = create_engine(test_settings)
+        try:
+            async with engine.connect() as conn:
+                return await conn.run_sync(
+                    lambda sync_conn: compare_metadata(
+                        MigrationContext.configure(
+                            sync_conn, opts={"include_object": include_object}
+                        ),
+                        Base.metadata,
+                    )
+                )
+        finally:
+            await engine.dispose()
+
+    assert run_async(_diff) == []

@@ -25,16 +25,12 @@ if config.config_file_name is not None:
 if not config.get_main_option("sqlalchemy.url"):
     config.set_main_option("sqlalchemy.url", load_settings().sqlalchemy_url.replace("%", "%%"))
 
-# No ORM models exist yet (domain tables arrive in later phases).
-target_metadata = None
+import scout.models  # noqa: E402,F401  (registers all tables on Base.metadata)
+from scout.models.base import Base  # noqa: E402
 
-# PostGIS and other extensions create objects (e.g. spatial_ref_sys, topology schema)
-# that migrations must never manage (architecture §9.5.1, limitation 3).
-EXTENSION_OWNED_TABLES = {"spatial_ref_sys"}
+target_metadata = Base.metadata
 
-
-def include_object(obj, name, type_, reflected, compare_to):  # type: ignore[no-untyped-def]
-    return not (type_ == "table" and name in EXTENSION_OWNED_TABLES)
+from scout.migrations.env_helpers import include_object  # noqa: E402
 
 
 def run_migrations_offline() -> None:

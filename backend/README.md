@@ -5,17 +5,17 @@ Backend for Scout, the personal apartment discovery agent. Requirements live in
 [`../docs/SCOUT_ARCHITECTURE.md`](../docs/SCOUT_ARCHITECTURE.md); both are the
 source of truth.
 
-**Current phase: 04.1 — backend foundation.** This includes the project structure,
-configuration, PostgreSQL connectivity, migrations, health checks and tests. There
-is no authentication, Claude integration, submissions, evaluation, routing,
-scheduling or source connectors yet.
+**Current phase: 04.2 — authentication and account recovery** (on top of the 04.1
+foundation). Not built yet: Claude integration, the conversation module,
+submissions, evaluation, routing, scheduling and source connectors.
 
 ## Implementation status
 
 | Phase | Scope | Status |
 |---|---|---|
 | **04.1** | Project structure, configuration and secrets, PostgreSQL connectivity, migrations (required extensions), health endpoints, tests, development docs | **Done** |
-| 04.2+ | Domain schema, conversation and messages, authentication with passkeys and recovery, Claude gateway with spend cap, chat submissions, evaluation engine, preferences, scheduled discovery, Lucrum connector (fixtures only, disabled), location data and pedestrian routing (04.5, incl. the beach access-point list for your review), frontend API contract | Not started |
+| **04.2** | Passkey authentication, sessions, recovery codes, recovery sessions, operator recovery, security events and audit log | **Done** |
+| 04.3+ | Conversation and messages (including surfacing security events), Claude gateway with spend cap, chat submissions, evaluation engine, preferences, scheduled discovery, Lucrum connector (fixtures only, disabled), location data and pedestrian routing (04.5, incl. the beach access-point list for your review), frontend API contract | Not started |
 
 - **CI:** a GitHub Actions workflow runs tests, lint, format and strict type checks (see "Continuous integration" below).
 - **Deferred by decision:** Dockerfile and Render service configuration. Revisited closer to production readiness; **nothing is deployed**.
@@ -35,11 +35,15 @@ backend/
 │   ├── config.py             # environment-based settings, secret handling
 │   ├── db.py                 # async engine, sessions, readiness checks
 │   ├── main.py               # ASGI entry point (factory)
+│   ├── cli.py                # operator CLI (`scout auth issue-setup-token`)
+│   ├── clock.py              # injectable clock (testable expiry/throttling)
+│   ├── auth/                 # passkeys, sessions, recovery, throttling, events
+│   ├── models/               # SQLAlchemy ORM models
 │   ├── api/
 │   │   ├── app.py            # FastAPI application factory
 │   │   └── health.py         # /health/live and /health/ready
 │   └── migrations/           # Alembic environment and versions
-│       └── versions/0001_required_extensions.py
+│       └── versions/         # 0001 extensions, 0002 authentication
 └── tests/                    # pytest suite (unit + database tests)
 ```
 
@@ -115,6 +119,106 @@ Secrets are handled as follows:
 - Real secrets belong in the hosting platform's secret store, never in the repository.
 - `.env` is git-ignored.
 
+## Authentication and account recovery (Phase 04.2)
+
+Scout has a single user account, enforced by the database (`users.singleton`: `CHECK` + `UNIQUE`, so a second row is impossible). Sign-in uses **passkeys (WebAuthn)**. There are no passwords, email, SMS or external identity providers.
+
+### Sessions
+
+| Kind | Created by | Lifetime | Can do |
+|---|---|---|---|
+| `full` | Passkey sign-in, or the first passkey at bootstrap | 30 days of inactivity; **never more than 180 days** after creation | Everything |
+| `recovery` | Recovery code, or operator-recovery token | **Fixed 30 minutes**, never extended, never upgraded | Only account recovery: view session, list/register/revoke passkeys, view/regenerate recovery codes, list/revoke sessions, log out |
+
+How sessions are carried:
+- **Cookies:** an httpOnly `__Host-scout_session` cookie plus a readable `__Host-scout_csrf` cookie. Without `__Host-` when `SCOUT_SESSION_COOKIE_SECURE=false`, for plain-http local development only.
+- **Storage:** the database stores only SHA-256 hashes of both values.
+- **State-changing requests** must send `X-CSRF-Token` matching the CSRF cookie, and, if the browser sends an `Origin`, it must be in `SCOUT_WEBAUTHN_ORIGINS`. Sign-in endpoints are origin-checked too.
+
+### Endpoints (`/v1/auth`)
+
+| Endpoint | Access |
+|---|---|
+| `GET /status`; `POST /bootstrap/options`, `/bootstrap/verify`; `POST /login/options`, `/login/verify`; `POST /recovery/verify`; `POST /operator-recovery/verify` | Open (origin-checked) |
+| `GET /session`; `POST /logout`; `GET /passkeys`; `POST /passkeys/options`, `/passkeys/verify`; `DELETE /passkeys/{id}`; `GET`/`POST /recovery-codes`; `GET /sessions`; `DELETE /sessions/{id}` | Full **or** recovery session |
+| `PATCH /passkeys/{id}` (rename); `GET /security-events` | Full session only. Every future Scout endpoint is full-session only too |
+
+Errors return `{"error": <code>, "message": <text>}`. A throttled request returns 429 with `Retry-After`.
+
+### Passkey backup flags
+
+Passkeys report the authenticator's WebAuthn **backup eligible (BE)** and **backup state (BS)** flags, refreshed at every sign-in. The API exposes them with a `backup_status` and a plain-language `backup_description`:
+
+| `backup_status` | Meaning |
+|---|---|
+| `device_bound` | Not backup-eligible: lost with the authenticator |
+| `backup_eligible_not_backed_up` | Could be backed up, but wasn't at the last report |
+| `backed_up` | The authenticator says it is backed up. Scout **cannot** confirm on which devices it's available |
+
+Scout never claims a passkey is synced.
+
+### Lock-out protections
+
+- **Last-passkey guard:** revoking a passkey is refused if it would leave no active passkey for the *current* site identity (RP ID). Register the replacement first, then revoke the old one. This also applies in recovery sessions.
+- **Recovery codes:**
+  - 10 codes of 20 characters (Crockford base32, about 100 bits each), shown **once**.
+  - Stored only as Argon2id hashes.
+  - Regenerating invalidates the previous set in the same transaction.
+  - Input is case-insensitive and tolerates spaces/hyphens and O/I/L confusion.
+- **Throttling:**
+  - Recovery codes and operator tokens: after 5 failures, a 1-minute delay that doubles with each further failure, up to 24 hours.
+  - Passkey sign-in: after 10 failures, 1 minute doubling, up to 1 hour.
+  - Attempts made during a delay are rejected without being checked.
+- **Domain migration:** each passkey records its RP ID, and only passkeys matching the current `SCOUT_WEBAUTHN_RP_ID` can sign in. Recovery codes are domain-independent.
+
+### Runbooks
+
+**First setup (bootstrap):**
+
+```bash
+uv run scout auth issue-setup-token --purpose bootstrap
+```
+
+The command prints a one-time token (valid up to 30 minutes, shown once, stored only as a hash). The frontend sends it to `/bootstrap/options` and `/bootstrap/verify` to register the first passkey. Bootstrap is then permanently disabled. Next steps: generate recovery codes and register a second passkey.
+
+**Lost device:**
+1. Sign in with a recovery code (`/recovery/verify`) to open a recovery session.
+2. Register a replacement passkey.
+3. Revoke the lost one.
+4. Regenerate recovery codes if you've used many.
+
+**Lost passkeys *and* recovery codes (last resort):** from the server shell (e.g. the hosting dashboard), run:
+
+```bash
+uv run scout auth issue-setup-token --purpose operator_recovery
+```
+
+Then use the token at `/operator-recovery/verify` to get a recovery session. Anyone with access to the hosting account can do this, so that account needs strong 2FA (a production launch requirement).
+
+Every setup token:
+- is single-use and bound to its purpose;
+- expires within 30 minutes;
+- replaces earlier unused tokens of the same purpose;
+- is logged as a security event when issued and when used.
+
+### Security records
+
+- `security_events` and `audit_log` are **append-only**: database triggers reject `UPDATE`, `DELETE` and `TRUNCATE` for every role.
+- The event recorder accepts only listed event types and detail fields with scalar values. Recovery codes, tokens, cookies, challenges and credential data therefore can't be written to them, and a test checks stored records after real flows.
+- Events are stored now. They appear in your Scout conversation from Phase 04.3.
+
+### Authentication settings
+
+| Variable | Default | Notes |
+|---|---|---|
+| `SCOUT_WEBAUTHN_RP_ID` | `localhost` | Site identity passkeys are bound to. **Required** (not localhost) in production |
+| `SCOUT_WEBAUTHN_RP_NAME` | `Scout` | Shown by the authenticator |
+| `SCOUT_WEBAUTHN_ORIGINS` | `["http://localhost:8000"]` | JSON list of exact allowed origins; https-only in production |
+| `SCOUT_WEBAUTHN_REQUIRE_USER_VERIFICATION` | `true` | Biometric or PIN on the authenticator |
+| `SCOUT_SESSION_COOKIE_SECURE` | `true` | Must be true in production |
+| `SCOUT_DEV_AUTH_TOKEN` | *(unset)* | **Development only.** At least 32 characters; sent as `Authorization: Bearer …` and acts as a full session for the existing account. **Production configuration rejects it** |
+| `SCOUT_ARGON2_TIME_COST` / `_MEMORY_KIB` / `_PARALLELISM` | `3` / `65536` / `4` | Production minimum t ≥ 2, m ≥ 19456 KiB. Tests use lower values |
+
 ## Dependency notes
 
 ### Test client: `httpx2` instead of `httpx`
@@ -127,6 +231,8 @@ The original plan (architecture §10.3) assumed `httpx` for FastAPI's test clien
 | `starlette` | **1.10.0** | ASGI toolkit used by FastAPI; provides `starlette.testclient.TestClient`, which `fastapi.testclient` re-exports |
 | `httpx2` | **2.17.0** | HTTP client used by the test client (**dev dependency only**); pins `httpcore2==2.17.0` and needs `anyio>=4.10` (locked: `anyio` 4.16.0) |
 | `httpx` | **not installed** | Was planned; nothing in the dependency tree requires it any more |
+
+Phase 04.2 added `webauthn` **3.0.1** (Duo Labs' WebAuthn library) and `argon2-cffi` **25.1.0**, both approved. `cbor2` and `cryptography` come in through `webauthn`; the tests' software authenticator also uses them.
 
 Why the switch:
 - **Starlette 1.10.0 prefers `httpx2`.** Its `testclient` module first tries `import httpx2 as httpx`. Only if that fails does it fall back to `httpx`, emitting `StarletteDeprecationWarning` ("Using `httpx` with `starlette.testclient` is deprecated; install `httpx2` instead."). If neither is installed, it raises an error. We saw that warning with `httpx` installed, so `httpx2` is the supported path for this Starlette version.

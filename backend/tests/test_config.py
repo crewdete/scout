@@ -86,4 +86,6 @@ def test_dotenv_is_read_in_development_but_ignored_in_production(
     assert load_settings().log_level == "ERROR"
 
     monkeypatch.setenv("SCOUT_ENVIRONMENT", "production")
+    monkeypatch.setenv("SCOUT_WEBAUTHN_RP_ID", "scout.example")
+    monkeypatch.setenv("SCOUT_WEBAUTHN_ORIGINS", '["https://scout.example"]')
     assert load_settings().log_level == "INFO"

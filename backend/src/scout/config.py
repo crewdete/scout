@@ -67,6 +67,26 @@ class Settings(BaseSettings):
     # and cannot be enabled before the source registry + legal-review gate exists.
     sources_live_fetch_enabled: bool = False
 
+    # --- Authentication (architecture §9.1) -------------------------------------------
+    # WebAuthn relying-party identity. Passkeys are bound to this value: changing it
+    # (e.g. a later domain migration) makes passkeys registered under the old value
+    # unusable; recovery codes keep working (architecture §9.1.2).
+    webauthn_rp_id: str = "localhost"
+    webauthn_rp_name: str = "Scout"
+    # Exact origins (scheme://host[:port]) allowed for WebAuthn ceremonies and for
+    # state-changing browser requests.
+    webauthn_origins: list[str] = Field(default_factory=lambda: ["http://localhost:8000"])
+    webauthn_require_user_verification: bool = True
+    # Secure cookies (and the __Host- prefix). Must be true in production; may be false
+    # only for plain-http local development.
+    session_cookie_secure: bool = True
+    # Development-only sign-in shortcut (approved decision 6). Rejected in production.
+    dev_auth_token: SecretStr | None = None
+    # Argon2id cost for recovery-code hashes (production minimums enforced below).
+    argon2_time_cost: int = Field(3, ge=1, le=10)
+    argon2_memory_kib: int = Field(65536, ge=8, le=1048576)
+    argon2_parallelism: int = Field(4, ge=1, le=16)
+
     @field_validator("database_url", mode="after")
     @classmethod
     def _normalize_db_url(cls, value: SecretStr) -> SecretStr:
@@ -88,9 +108,28 @@ class Settings(BaseSettings):
                 "sources requires the source registry and a recorded legal review "
                 "(SCOUT_SPEC §10A, architecture §9.6), which do not exist yet."
             )
-        if self.environment is Environment.PRODUCTION and self.log_level == "DEBUG":
-            raise ValueError("DEBUG logging is not allowed in production")
+        if self.environment is Environment.PRODUCTION:
+            self._enforce_production_rules()
+        if self.dev_auth_token is not None and len(self.dev_auth_token.get_secret_value()) < 32:
+            raise ValueError("SCOUT_DEV_AUTH_TOKEN must be at least 32 characters")
         return self
+
+    def _enforce_production_rules(self) -> None:
+        if self.log_level == "DEBUG":
+            raise ValueError("DEBUG logging is not allowed in production")
+        if self.dev_auth_token is not None:
+            raise ValueError(
+                "SCOUT_DEV_AUTH_TOKEN (development sign-in shortcut) is not allowed in production"
+            )
+        if not self.session_cookie_secure:
+            raise ValueError("SCOUT_SESSION_COOKIE_SECURE must be true in production")
+        if self.webauthn_rp_id in {"localhost", "127.0.0.1", ""}:
+            raise ValueError("SCOUT_WEBAUTHN_RP_ID must be set to the production host")
+        origins = self.webauthn_origins
+        if not origins or any(not o.startswith("https://") for o in origins):
+            raise ValueError("SCOUT_WEBAUTHN_ORIGINS must be non-empty and https in production")
+        if self.argon2_time_cost < 2 or self.argon2_memory_kib < 19456:
+            raise ValueError("Argon2 parameters below the production minimum (t>=2, m>=19456 KiB)")
 
     @property
     def is_production(self) -> bool:
