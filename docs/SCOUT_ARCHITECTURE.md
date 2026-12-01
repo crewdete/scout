@@ -72,7 +72,7 @@ These are derived from the spec:
 | `sources` | Source registry, compliance gate, adapter interface, Lucrum adapter, fixtures |
 | `discovery` | Run orchestration per scheduled slot; idempotency; run summaries |
 | `listings` | Normalization, dedup, observations, lifecycle state machine |
-| `evaluation` | Hard constraints, budget (D9), geo / beach distance, outcome (Qualified / Needs verification / Rejected), scoring, explanations |
+| `evaluation` | Hard constraints, budget (D9), geo / routed beach walking time, outcome (Qualified / Needs verification / Rejected), scoring, explanations |
 | `preferences` | The five layers, precedence, change proposals, confirmation, audit, learned-preference inference |
 | `media` | Upload validation, metadata stripping, storage, signed URLs, perceptual hashes |
 | `jobs` | Postgres-backed queue, retries, scheduling triggers |
@@ -190,7 +190,7 @@ Grouped by area. `id` columns are UUIDv7 (time-ordered). All timestamps are `tim
 | `llm_budget_periods` | period (YYYY-MM, America/Sao_Paulo calendar month), cap_usd (default **40.00**), safety_margin_usd, spent_usd, reserved_usd, thresholds_notified (array), cap_changed_by / at | One row per month; the cap is enforced against this row (§10.2) |
 | `llm_calls` | id, period, role (`chat`, `extraction`, `photo_assessment`, `feedback_features`, `digest`), priority_tier (1–3), model, status (`reserved`, `settled`, `released`, `denied`), estimated_max_usd, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, actual_usd, price_table_version, related entity, created_at | Ledger of every Claude call, including denials |
 | `llm_price_table` | version, model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, effective_from | Prices are configuration, not code |
-| `geo_streets`, `geo_street_segments`, `geo_beach_access`, `geo_area_ratings` | geometry, names (with normalized variants), walking distance to the nearest beach access per segment, desirability rating (user-curated), data source and licence | Reference data (§7.4) |
+| `geo_extracts`, `geo_streets`, `geo_address_points`, `geo_beach_access_points`, `geo_pedestrian_routes`, `geo_area_ratings` | extract date and licence; street names (normalized variants); address points / building entrances with origin type; reviewed beach access points (approval status); per-origin route length, geometry, access point; user-approved street desirability | Reference data for pedestrian routing (§7.4). Walking **time** is computed from route length and the approved pace; never stored without one |
 
 ### 2.4 Retention (approved, A12)
 
@@ -349,7 +349,7 @@ analyze_submission
  ├─ Normalization (deterministic): money parsing (R$ 1.234,56), IPTU annual→monthly, area units, street name normalization
  ├─ Consistency checks (deterministic): displayed total vs. computed sum (flag mismatches), area vs. bedrooms plausibility
  ├─ Dedup/merge (§6) → attach to existing apartment or create a new one; record listing_source (origin=user_submitted)
- ├─ Geo resolution (§7.4) → location precision + beach walking distance (estimated unless exact)
+ ├─ Geo resolution (§7.4) → address-point match + routed beach walking time, or `unknown` with reason (never estimated)
  ├─ Evaluation (deterministic) → outcome + missing_requirements + score + explanation
  └─ Reply: `submission_result` message with the card, the outcome, what was extracted from where,
      what is missing, and 1–3 targeted questions ("Does the listing say whether pets are allowed?")
@@ -457,36 +457,52 @@ All three Claude roles support vision and structured outputs. Current models and
 
 Keeping them separate avoids the classic bug where a user's "saved" is overwritten by a pipeline status.
 
-### 6.4 Re-surfacing rule (approved with clarification, A15; resolves spec Q-D2)
+### 6.4 Re-surfacing rule (A15; resolves spec Q-D2), rejected apartments (O-3) and initial values (O-8)
 
 An apartment that was already delivered, or already known, appears again in a discovery batch **only** when the change makes it meaningfully more relevant. Every check is deterministic and recorded as `delivery_records.reason`.
 
 | Trigger | Re-surfaces? |
 |---|---|
-| **Eligibility improves:** outcome moves `rejected` → `needs_verification` or `qualified` (e.g. a price drop brings the total under R$ 6,000) | Yes: reason `eligibility_changed` |
+| **Eligibility improves** (Scout-rejected only): outcome moves `rejected` → `needs_verification` or `qualified` (e.g. a price drop brings the total under R$ 6,000) | Yes: reason `eligibility_changed` |
 | **Qualification improves:** `needs_verification` → `qualified` (missing data verified or stated by you) | Yes: reason `became_qualified` |
 | **Ranking improves materially:** the apartment was qualified but not delivered (below the quality bar, or outside the top 5), and its new score places it in the current top-5 qualified selection **and** clears the quality bar | Yes: reason `rank_improved` |
-| **Ranking of an already-delivered qualified apartment rises** | Only if the score gain is at least the configured **minimum relevance gain** *and* the cooldown has passed: reason `more_relevant` |
+| **Ranking of an already-delivered qualified apartment rises** | Only if it meets all of the "more relevant" thresholds below: reason `more_relevant` |
 | Any other change (small price drops, cosmetic edits, a repost with the same terms, a change that doesn't move outcome or rank) | **No.** Recorded in the apartment's history and shown on its card ("price changed on <date>"), but not delivered |
+| **Any change to an apartment you rejected** (price change, repost, cross-site duplicate, new photos, data correction) | **Never** (decision O-3) |
 
-Guards against repetition:
-- **Cooldown:** an apartment re-surfaces at most once per cooldown period (configurable), except for eligibility or qualification improvements.
-- **Apartments you rejected** are never re-surfaced automatically. Scout may mention a material change only when you ask about that apartment. (Proposed default; see §12, open question O-3.)
-- **Configurable parameters:** the minimum relevance gain and the cooldown length are configuration values. Initial values are set during implementation and tuned with your feedback. They are delivery-noise controls, not apartment criteria.
+#### Apartments you rejected (O-3)
 
----
+- A user rejection is **sticky**. The apartment is never delivered again automatically, by any trigger above.
+- **Reposts and duplicates inherit the rejection.** A listing matched to a rejected apartment (§6.1) stays rejected. A *possible* duplicate of a rejected apartment (the uncertain band) is **suppressed rather than delivered or asked about**, since asking would itself re-surface it. Each run summary reports only a count ("2 listings held back as possible duplicates of apartments you rejected"), and you can ask to see them.
+- **Only you can reconsider it:** with the card action `Reconsider`, or by asking Scout in the chat. A chat request produces a confirmation card that you approve with a button (the same out-of-band pattern as §8.2); Scout can't reconsider on its own initiative.
+- **The rejection history is preserved:** user-status changes are append-only (`apartment_events`, type `status_changed`, with the reason and the originating message or action). Reconsidering adds a new event; it never erases the rejection.
 
-## 7. Evaluation engine (hard constraints, budget, geo, scoring)
+#### Proposed initial values (O-8): conservative, configurable, not permanent
+
+| Parameter | Proposed initial value | Why conservative | Trade-off |
+|---|---|---|---|
+| Score scale | 0–100 (normalized per profile version) | Makes thresholds readable | — |
+| **Minimum relevance gain** for `more_relevant` | **+15 points** *and* a rise of **≥ 3 rank positions** among currently qualified apartments *and* landing in the batch's top 5 | Both an absolute and a relative test must pass, so normal score jitter (small price moves, new photos) can't trigger a repeat | A real but modest improvement won't be re-sent; you can still see it on the card and in history |
+| **Cooldown** for `more_relevant` | **30 days** per apartment | At most one ranking-based re-surfacing per month | A second genuine improvement within 30 days waits; eligibility and qualification changes bypass the cooldown |
+| **Lifetime limit** for `more_relevant` | **1** per apartment | Prevents the same apartment cycling back repeatedly | Later ranking gains appear only on the card; eligibility and qualification changes still re-surface |
+| **Re-surfaced items per batch** | **≤ 2**, counted inside the 5 Qualified slots | Keeps batches focused on new discoveries | Occasionally a re-surfaced item waits for the next batch |
+| Price change on its own | Never a trigger by itself; only through its effect on eligibility, qualification or rank | Avoids "price changed by R$ 50" noise | — |
+
+All values are configuration, applied per profile version, and listed in the decision log. They are tuned with your feedback and are **not** apartment criteria.
 
 ### 7.1 Hard constraints
 
-- H1–H11 (spec §4.3) are pure functions over resolved field values plus the active profile version. Each returns `pass`, `fail` or `unknown`, with evidence.
-- **Criteria are data, not code.** Whether a requirement is a hard constraint or a soft preference, and its parameters, come from the preference profile (seeded from the spec). The engine treats any criterion as hard or soft without code changes, and the architecture takes no position on which criteria are hard. See §7.5 for the established criteria and two wording differences that need your confirmation.
-- **Bedrooms (confirmed):** exactly one bedroom. Studios/*conjugados* and 2-bedroom apartments fail. Resolves spec Q-C1.
-- **Subjective constraints** ("modern interior", "good light", "clean", and room size or marble where they are judged from photos) use photo-assessment outputs with confidence thresholds:
-  - low confidence or no photos → `unknown`, never `pass`;
+- The hard requirements (spec §4.3: H1, H3, H5–H12; H2 and H4 are now soft) are pure functions over resolved field values plus the active profile version. Each returns `pass`, `fail` or `unknown`, with evidence.
+- **Criteria are data, but changes are protected.** The layer (hard or soft) and parameters of each criterion come from the preference profile, which is seeded from the spec. Configurability means a **user-approved** change needs no code change. It does **not** allow Claude, the learning engine or any automated process to change a criterion: see §8.2, rule 7.
+- **Bedrooms:** exactly one bedroom. Studios/*conjugados* and 2-bedroom apartments fail.
+- **Subjective constraints** ("modern interior", "good light", "clean", "unattractive marble") use photo-assessment outputs with confidence thresholds:
+  - low confidence or no usable photos → `unknown`, never `pass`;
   - a clear negative → `fail`, with the evidence photos cited.
-- **"Large" bedroom and living room:** there is no measurable definition yet, by your decision. Until one exists, photo-based judgement is reported as an assessment with confidence; no numeric threshold is invented.
+- **Marble (H12, O-2):**
+  - **Fails only** when unattractive marble flooring or finishes are clearly identifiable: a confident photo judgement, or an explicit description.
+  - **Marble as such is not a failure.**
+  - Marble present but its appearance not confidently assessable → `unknown` → Needs verification.
+  - What counts as "unattractive" is not yet defined concretely (spec Q-C7). The photo assessment records its reasoning and confidence, and the threshold for "clearly identifiable" is conservative: when in doubt, `unknown`.
 
 ### 7.2 Budget (D9)
 
@@ -505,45 +521,67 @@ total = rent + condo + iptu_monthly + Σ mandatory_recurring_charges
 score = Σ weight_i × feature_i
 ```
 
-- Features include: beach distance (strong), area desirability, aesthetic features, professional-representation signal, learned preferences, active temporary boosts.
+- Features include:
+  - beach walking time, when known (strong);
+  - area desirability, when the approved-streets list exists;
+  - **large bedroom and large living room** (strong soft preferences, O-1);
+  - other aesthetic features;
+  - professional-representation signal;
+  - learned preferences;
+  - active temporary boosts.
+- **Soft features never change the outcome.** Room size that is unknown, or not demonstrably large, contributes **zero** (neutral, never a penalty). A **demonstrably large** bedroom or living room adds positive weight. Room size can never cause exclusion or Needs verification (O-1). No numeric room-size definition is used (Q-C2 deferred); "demonstrably large" means confident photo or description evidence, recorded as such.
 - Weights live in the preference profile, so each score is reproducible from `profile_version_id`.
 - The score breakdown is stored and drives the "why" explanation.
 
-### 7.4 Decision: location and beach distance
+### 7.4 Decision: location and beach walking time
+
+**Rule (O-4; spec §4.1):** actual **pedestrian routing**, never straight-line distance:
+- **from** the building entrance, or the best available address point for the exact building,
+- **to** a practical public beach access point,
+- strictly **< 5 minutes** on foot.
+
+If reliable routing or a sufficiently precise address is unavailable, the walking time is **unknown**. It is never estimated.
 
 | Option | Pros | Cons |
 |---|---|---|
-| Google Maps / Mapbox geocoding + routing per listing | Accurate addresses | Per-call cost; terms restrict storing results; a third-party dependency on every evaluation |
-| Public Nominatim + routing services per listing | Free | Usage policies forbid heavy or automated use; availability not guaranteed |
-| **Precomputed Copacabana reference dataset from OpenStreetMap, plus a user-curated desirability layer** | Copacabana is small (a few dozen streets): beach access points and street segments with walking distance to the nearest access are computed **once, offline**; deterministic, free, fast, no per-listing third-party calls; stays transparent ("street segment estimate") | Building-number precision depends on OSM address coverage; needs ODbL attribution; a one-time data preparation step |
+| Commercial geocoding + routing APIs (Google, Mapbox) per listing | Good address coverage | Per-call cost; terms restrict storing results; a third-party dependency on every evaluation |
+| Public OSM services (Nominatim, public routing demos) per listing | Free | Usage policies forbid heavy or automated use; availability not guaranteed |
+| **Offline pedestrian routing over an OpenStreetMap extract of Copacabana, precomputed per address point** | Deterministic, free, reproducible; no per-listing external calls; route geometry kept as evidence; Copacabana is small enough to precompute fully | Depends on OSM's coverage of building entrances, address points and sidewalks/crossings (O-10); needs ODbL attribution and a data-preparation step |
 
-**Approved (A11): the precomputed OSM-derived dataset, combined with your approved-streets list.**
-- How "less than five minutes walking" converts into a distance or route threshold is a configured parameter **still awaiting your confirmation**. Scout does not invent it (open question O-4).
-- Until the approved-streets list exists, the location-desirability check returns `unknown` for every listing. No street is assumed desirable or undesirable.
-- Listing addresses are matched to a street, a segment (when a number is present) and a walking distance, each with a precision level:
-  - an exact building → **verified** distance;
-  - street level only → **estimated** distance, using the range across the street's segments; if even the street's best segment exceeds the 5-minute limit, the constraint fails.
-- The "desirable areas" layer is **your** curated input (spec Q-C3). Scout never invents safety claims.
-- A paid geocoder can be added later as an optional adapter, if address precision proves insufficient.
+**Approved (A11): offline OSM-based pedestrian routing, plus your approved-streets list.** Design for the location-data phase:
 
-### 7.5 Established criteria and how the engine treats them
+1. **Data:** a versioned OSM extract covering Copacabana plus a margin (ODbL). Stored in `geo_*` tables with the extract date.
+2. **Pedestrian network:** walkable ways, sidewalks, footways and pedestrian crossings. Crossings of Avenida Atlântica are modelled only where OSM maps a crossing; no shortcuts are invented.
+3. **Origins:** building entrances (`entrance=*`) when mapped; otherwise the address point of that exact building (house number on the building or address node). Each origin records its type.
+4. **Destinations, "practical public beach access points":** candidate points where the pedestrian network reaches the sand, derived from OSM. The candidate list is **reviewed and approved before use**; it is not assumed complete or correct.
+5. **Routing:** shortest pedestrian path from each origin to its nearest approved access point. Stored per origin: route length, geometry, access point used, data version. The routing tool (a graph library or an offline router) is chosen in the location-data phase. No external routing service is called per listing.
+6. **Time:** route length ÷ an **approved walking pace**. That pace, and whether waiting at signalled crossings is included, is a parameter **awaiting your approval**. Until approved, every walking time is `unknown`. The requirement passes only if time < 300 s.
+7. **Matching a listing:** normalized street name + exact house number → origin.
+   - Street without a number, an ambiguous match, a building missing from OSM, or a gap in the network → **`unknown`**, with the reason shown.
+   - No street-level approximation and no "nearest building" substitution.
+   - (A provable lower bound, e.g. "every point on this street is ≥ 5 minutes away", is **not** used, because it is also a form of approximation. It could be added later only with your approval.)
+8. **Evidence on the card:** walking time, method ("pedestrian routing, OSM <date>"), origin type, access point and route length. Or "unknown — <reason>".
+9. **Desirability:** comes only from your approved-streets list (spec Q-C3, deferred). Until then it is `unknown` for every listing. Scout never infers safety or desirability on its own.
+10. A commercial geocoding or routing adapter may be added later only with your approval (cost and terms).
 
-The criteria themselves are defined in `SCOUT_SPEC.md` §4 and are **not changed by this document**. Your Phase 03 review restated these established decisions:
+### 7.5 Criteria status (user decisions of 2026-12-01)
 
-| Restated decision (review of 2026-12-01) | Spec | Engine treatment |
+The criteria are defined in `SCOUT_SPEC.md` §4. This table shows how the engine treats them after your decisions.
+
+| Criterion | Type | Engine treatment |
 |---|---|---|
-| Exactly one bedroom; studios and 2-bedroom apartments excluded | H1 | Hard: `bedrooms == 1`, studio/conjugado → fail |
-| Minimum 60 m² | H3 | Hard: area ≥ 60 m²; area type (útil/total) recorded |
-| Less than five minutes' walking distance from the beach | H11 | Hard; distance conversion pending (O-4) |
-| Unfurnished or semi-furnished; no pre-furnished living room or bedroom | H9 | Hard; per-room furnishing from text and photos, unknown if not visible |
-| Large bedroom and living room are **preferred** | Spec lists "Large bedroom" (H2) and "Large living room" (H4) as **non-negotiable** | **Wording difference, needs your confirmation (O-1).** Until confirmed, the seed profile follows the spec (hard). Note the consequence: with no measurable definition, a hard "large" requirement can only pass on a confident photo judgement; otherwise it is `unknown`, and the listing stays in Needs verification |
-| Unattractive marble flooring or finishes are **unacceptable** | Spec lists "No ugly marble" under aesthetic **preferences** (soft, §4.4) | **Wording difference, needs your confirmation (O-2).** Until confirmed, the seed profile follows the spec (strong negative preference). If confirmed as hard, the same photo-confidence rule applies (`unknown` when not visible) |
-
-Both differences are a one-line change to the seed profile once you confirm. They are recorded as an explicit, dated change to the spec and profile; nothing is changed silently.
+| Exactly one bedroom (studios and 2-bedroom excluded) | Hard (H1) | `bedrooms == 1`; studio/conjugado → fail |
+| Minimum 60 m² | Hard (H3) | area ≥ 60 m²; area type recorded; unknown area → unknown |
+| Pedestrian route < 5 min to a practical beach access point | Hard (H11) | §7.4; unknown unless routed from a precise address with an approved pace |
+| Unfurnished / semi-furnished; no pre-furnished living room or bedroom | Hard (H9) | Per-room furnishing from text and photos; unknown if not determinable |
+| Unattractive marble flooring or finishes | **Hard exclusion when clearly identifiable** (H12, O-2) | Confident evidence → fail; marble alone isn't a fail; not assessable → unknown → Needs verification |
+| Large bedroom, large living room | **Soft, strong preference** (O-1) | Raises rank when evidenced; never excludes; never causes Needs verification; no numeric definition (deferred) |
+| Desirable streets | Part of H11 (spec §4.1: hard filter on clearly undesirable areas + strong ranking factor); list deferred | `unknown` until you provide the list. **Consequence:** while this hard component is `unknown`, **no listing can reach Qualified**; strong listings appear only under Needs verification. Providing the list (or deciding how H11 behaves until then) is needed before discovery results can be Qualified; see §12.2 |
+| Budget, pets, modern, light, clean | Hard (H10, H8, H5–H7) | Unchanged |
 
 ---
 
-## 8. Conversational preference learning and protection of hard constraints
+## 8. Conversational preference learning and protection of the criteria
 
 ### 8.1 Flow
 
@@ -578,6 +616,15 @@ user message ──► chat agent (Claude) ──► tool call: record_feedback 
 4. **Inferred learning never touches hard constraints.** The learned-preference engine writes only `learned`-layer items with bounded weights (e.g. |w| ≤ 0.5 of the corresponding soft weight). If behaviour repeatedly contradicts a hard constraint (e.g. you save listings over budget), Scout may **ask** in the conversation. It never changes the constraint.
 5. **Proposals show a diff:** old value → new value, effective date, layer. Confirmations record `effective_from`, the confirming message or action, and a new profile version (spec §7.3).
 6. **Temporary instructions** carry an explicit scope (a date range, "next run only", or a condition) and expire automatically via a job. **Approved (A14; resolves spec Q-L2):** a temporary instruction can't relax a permanent hard requirement unless you explicitly confirm it exactly like a hard change, with an expiry.
+
+7. **Criteria reclassification is protected in both directions** (user clarification, 2026-12-01).
+   - All of the following are "criteria changes" and go through the confirmed change-set path in rules 1–3:
+     - moving a criterion between layers (hard → soft **or** soft → hard);
+     - adding or removing a hard requirement;
+     - changing a hard requirement's parameters, e.g. the walking pace or the marble confidence threshold.
+   - `preference_change_sets.touches_hard_constraint` is true for any of these, so they always need the Confirm action.
+   - The learning engine may only adjust **weights** of soft or learned items within bounds. It can't create, delete or reclassify criteria.
+   - Seeding and migrations of the initial profile are versioned and reviewed in code. A migration that changes a criterion's layer or parameters must cite the dated user decision it implements; CI checks that the seed profile matches the spec's criteria tables.
 
 ### 8.3 Learned preferences
 
@@ -856,30 +903,43 @@ Additional requirements from the review, and where they are addressed:
 - Independence from any single source: §11.
 - Everything kept inside Scout's frontend: §4, §10.2; no external messaging anywhere in the design.
 
-### 12.2 Final open questions
+### 12.2 Criteria questions: resolved (user decisions of 2026-12-01)
 
-**Criteria (need your answer; Scout will not invent them):**
+| # | Decision | Where applied |
+|---|---|---|
+| **O-1** ✅ | A large bedroom and living room are **soft preferences**: they raise ranking, never exclude, never cause Needs verification; no room dimensions invented | Spec §4.3 (H2, H4 reclassified), §4.4; architecture §7.3, §7.5 |
+| **O-2** ✅ | Unattractive marble flooring or finishes are a **hard exclusion when clearly identifiable**; marble alone isn't a fail; not confidently assessable → Needs verification | Spec §4.3 (H12); architecture §7.1, §7.5 |
+| **O-3** ✅ | Apartments you rejected **never re-appear automatically** (price change, repost or duplicate included); only your explicit request reconsiders them; rejection history preserved | Spec §8; architecture §6.4 |
+| **O-4** ✅ | Beach rule: **actual pedestrian routing** from the building entrance or best address point to a practical public beach access point, **strictly < 5 minutes**; otherwise **unknown**, never estimated | Spec §4.1; architecture §7.4 |
+| **Clarification** ✅ | Criteria changes in **either direction** (hard ↔ soft), and adding, removing or re-parameterizing hard requirements, need explicit user confirmation; neither Claude nor learning can do it | Spec §7.3; architecture §8.2 rule 7 |
+
+### 12.3 Deferred by decision (clearly not to be invented)
+
+| # | Item | Deferred until | Current behaviour |
+|---|---|---|---|
+| **O-5a** | Approved desirable-streets list (spec Q-C3) | Criteria-refinement step | Desirability `unknown` for every listing. **Important consequence:** desirability is part of hard requirement H11, so while it is `unknown`, no listing can be **Qualified**; strong listings appear only under Needs verification. This needs addressing before discovery results can be Qualified |
+| **O-5b** | Numeric definition of "large" (spec Q-C2) | Criteria-refinement step | Only confident evidence of large rooms adds to ranking; no thresholds |
+| **O-6** | Frontend packaging (single origin on the temporary address) | Joint backend/frontend architecture coordination | Design constraint documented in §9.1.2 |
+| **O-7** | Render Hobby vs Pro workspace plan | **Before deployment.** A comparison of actual requirements (recovery window, team features, limits) and current costs will be prepared then | Design works with either; independent backups are mandatory regardless |
+| **O-9** | Screenshot extraction accuracy testing | You provide real examples **and** explicitly approve the API spending | No evaluation runs |
+| **O-10** | OpenStreetMap coverage of Copacabana (entrances, address points, sidewalks, crossings, beach access) | Location-data phase | Determines how often the walking time is `unknown` |
+| **O-11** | Legal review | **Mandatory before** production collection (Lucrum), any page-snapshot retention, and production data storage in the USA | Lucrum disabled; no snapshots retained; no production deployment |
+| **O-12** | Production launch requirements: custom domain, strong 2FA on all service accounts, dedicated Anthropic API key, legal review | Production launch | Development uses a temporary address and a development-only auth fallback |
+
+### 12.4 Proposed, not final
+
+| # | Item | Status |
+|---|---|---|
+| **O-8** | Re-surfacing parameters: +15 points **and** ≥ 3 rank positions **and** top 5; 30-day cooldown; lifetime limit 1; ≤ 2 re-surfaced per batch (§6.4) | **Proposed initial values**, configurable; to be tuned with your feedback; not permanent decisions |
+
+### 12.5 Remaining questions that need your input when convenient
 
 | # | Question | Effect until answered |
 |---|---|---|
-| **O-1** | Your review says a large bedroom and living room are **preferred**; the spec lists them as **non-negotiable** (H2, H4). Which is correct? | The seed profile follows the spec (hard). Without a measurable definition, these are `unknown` unless a confident photo judgement exists, which keeps many listings in Needs verification |
-| **O-2** | Your review says unattractive marble flooring or finishes are **unacceptable**; the spec lists "no ugly marble" as a strong **preference**. Should it become a hard requirement? | The seed profile follows the spec (strong negative preference) |
-| **O-3** | Should apartments you rejected ever re-surface automatically after a material change? | Proposed default: never automatically; Scout only mentions the change if you ask |
-| **O-4** | How should "less than five minutes walking" be measured (e.g. walking-route distance to the nearest beach access, and at what walking pace)? | No threshold invented; the configured parameter stays unset, so the beach check is `unknown` |
-| **O-5** | The approved-streets list (spec Q-C3) and any measurable definition of "large" (spec Q-C2) | Deferred to the criteria-refinement step, by your decision; location desirability is `unknown` until then |
-| — | Remaining spec criteria questions: Q-C6 (which semi-furnished items are acceptable) and Q-C7 (what counts as unattractive marble, if O-2 makes it hard) | Handled as `unknown` / photo-assessed with confidence until refined |
-
-**Technical and coordination:**
-
-| # | Question | Notes |
-|---|---|---|
-| **O-6** | How the separately developed frontend is packaged for the single-origin setup on the temporary address (served by the backend under `/`, or proxied) | Needs agreement with the frontend project; affects cookies and passkeys (§9.1.2) |
-| **O-7** | Render workspace plan: Hobby (3-day recovery window) or Pro (7-day) | The independent nightly R2 dumps make Hobby acceptable; Pro costs more. Check prices at sign-up |
-| **O-8** | Initial values for the re-surfacing parameters (minimum relevance gain, cooldown) | Set during implementation, then tuned with your feedback; not apartment criteria |
-| **O-9** | Screenshot extraction accuracy on real QuintoAndar / ZAP screenshots | Measured with the evaluation set (20–40 screenshots from you); the run costs API money and needs your approval |
-| **O-10** | OpenStreetMap address coverage in Copacabana | Decides how often the distance is "estimated" rather than exact |
-| **O-11** | Whether the legal review allows storing raw page snapshots (fixtures, debugging) and confirms US-region hosting (§9.5.1) | Part of the pre-production legal review (D10) |
-| **O-12** | Production prerequisites before go-live: custom domain, strong 2FA on the hosting/GitHub/Anthropic/Cloudflare accounts, a dedicated Anthropic API key, the legal review | Checklist, not a design question |
+| **Q-pace** | The **walking pace** used to convert a pedestrian route's length into time, and whether waiting time at signalled crossings (e.g. Avenida Atlântica) is included. This is a hard-requirement parameter, so it needs your explicit approval (O-4 forbids estimating) | Every walking time stays `unknown`, so H11 is `unknown` for all listings |
+| **Q-C6** | Which semi-furnished items are acceptable outside the kitchen (spec) | Per-room furnishing judged from evidence; unclear cases `unknown` |
+| **Q-C7** | What "unattractive" marble means concretely (spec; partly resolved by O-2) | Conservative visual judgement; when in doubt `unknown` |
+| **Beach access points** | Approval of the reviewed list of practical public beach access points, prepared in the location-data phase (§7.4) | Routing destinations not finalized |
 
 ---
 
@@ -903,3 +963,4 @@ Additional requirements from the review, and where they are addressed:
 |---|---|
 | 2026-12-01 | Phase 03 architecture proposal created. |
 | 2026-12-01 | Review incorporated. A1–A15 recorded; Render verified (extensions OK; limitations documented: Virginia region, 3/7-day recovery windows, UTC cron); passkey recovery design added (§9.1.1); temporary-address and custom-domain constraints (§9.1.2); US$ 40 spend-cap enforcement (§10.2); re-surfacing rule (§6.4); criteria treated as data, with two wording differences flagged (§7.5); final open questions (§12.2). |
+| 2026-12-01 | Criteria decisions O-1 to O-4 applied (§6.4, §7.1, §7.3–§7.5); criteria protection in both directions (§8.2 rule 7); pedestrian-routing design (§7.4); proposed initial re-surfacing values (O-8); deferred and remaining items listed (§12.2–§12.5). |

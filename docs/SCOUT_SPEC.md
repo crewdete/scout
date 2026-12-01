@@ -86,7 +86,7 @@ These principles override convenience in every phase.
 |---|---|---|
 | City | Rio de Janeiro, Brazil | Hard |
 | Neighborhood | Copacabana | Hard |
-| Beach proximity | **< 5-minute walk** to the beach | Hard |
+| Beach proximity | Pedestrian route of **strictly less than 5 minutes** on foot to a practical public beach access point (rules below; decision O-4, 2026-12-01) | Hard |
 | Area quality | Privileged, established, desirable parts of Copacabana; recognized streets, good surroundings, lower-crime areas | Hard filter on clearly undesirable/unfamiliar locations + strong ranking factor |
 | Beach proximity (degree) | Closer is better | Soft (very high weight) |
 
@@ -95,7 +95,13 @@ Requirements:
 - Scout MUST NOT assume all of Copacabana is equally desirable.
 - Scout MUST NOT accept a listing merely because it *claims* to be in Copacabana; location claims should be checked against the address/street/coordinates when available.
 - Location scoring SHOULD eventually consider actual street/block context, beach walking distance, and reliable information about surroundings.
-- Walking distance MUST be labeled as either computed (with method/source) or estimated, never presented as exact when it is not.
+- **Beach walking time (decision O-4, 2026-12-01):**
+  - Computed with **actual pedestrian routing** over a walkable path network. **Never** straight-line distance.
+  - **Origin:** the building entrance, or the best available address point for the exact building. **Destination:** a practical public beach access point (a point where pedestrians can actually reach the sand).
+  - The route must take **strictly less than 5 minutes** on foot. Exactly 5:00 or more fails.
+  - If reliable pedestrian routing or a sufficiently precise address is unavailable, the walking time is **unknown**. It MUST NOT be estimated, approximated or invented. The requirement is then `unknown` (§5.3).
+  - The walking pace used to convert route length into time is a parameter requiring the user's explicit approval. Until approved, walking time is `unknown`.
+  - Computed walking times MUST show their method, origin point, access point and data source.
 - If the location cannot be determined well enough to evaluate the 5-minute rule, the listing's location status is **unknown** (see §5.3), not passing.
 - Location assessments MUST be transparent about uncertainty and cite sources for any safety-related statement.
 
@@ -113,19 +119,22 @@ Requirements:
 
 ### 4.3 Apartment Requirements (Hard Constraints)
 
+Numbering is kept stable; requirements reclassified by the user stay listed with their new status.
+
 | # | Requirement | Notes on evaluation |
 |---|---|---|
-| H1 | One bedroom | Exactly one bedroom (see open question Q-C1 about studios/2-bedroom). |
-| H2 | Large bedroom | Subjective; needs a measurable proxy (see Q-C2). |
+| H1 | One bedroom | Exactly one bedroom. Studios (*conjugado*/*kitchenette*) and 2-bedroom apartments are excluded (Q-C1 resolved). |
+| ~~H2~~ | ~~Large bedroom~~ | **Reclassified as a soft preference by the user on 2026-12-01 (decision O-1).** See §4.4. |
 | H3 | Minimum 60 m² | Usable/private area as stated by listing; record which area type was used. |
-| H4 | Large living room | Subjective; needs a measurable proxy (see Q-C2). |
+| ~~H4~~ | ~~Large living room~~ | **Reclassified as a soft preference by the user on 2026-12-01 (decision O-1).** See §4.4. |
 | H5 | Modern apartment interior | Assessed primarily from photos; confidence must be recorded. |
 | H6 | Good natural lighting | Assessed from photos/description; confidence must be recorded. |
 | H7 | Clean and well-maintained | Assessed from photos/description; confidence must be recorded. |
 | H8 | Pets allowed | Must be stated or verified; silence ≠ allowed. |
 | H9 | Unfurnished or semi-furnished | Kitchen furniture/appliances acceptable. Living room and bedroom MUST NOT come pre-furnished. |
 | H10 | Budget ≤ R$ 6,000 total | See §4.2. |
-| H11 | Location: Copacabana, desirable area, < 5 min walk to beach | See §4.1. |
+| H11 | Location: Copacabana, desirable area, pedestrian route < 5 min to the beach | See §4.1. |
+| H12 | **No unattractive marble flooring or finishes** | **Added as a hard exclusion by the user on 2026-12-01 (decision O-2).** Fails only when unattractive marble is **clearly identifiable** (confident photo evidence or explicit description). Marble alone is not a failure. If its appearance can't be confidently evaluated from the available photos, the requirement is `unknown` → Needs verification. What counts as "unattractive" is assessed visually with recorded confidence (Q-C7 still open). |
 
 Explicitly **not** requirements:
 
@@ -144,13 +153,20 @@ The target feel: **modern, tasteful, minimalist, well cared for.**
 | Contemporary finishes and walls | + |
 | Natural lighting (beyond the hard minimum) | + |
 | Taco wood flooring or ceramic flooring | + |
-| "Ugly" marble | − (strong negative) |
+| Large bedroom | + (strong; reclassified from hard, O-1) |
+| Large living room | + (strong; reclassified from hard, O-1) |
 | Minimalist design | + |
 | Modern balcony | + (plus, not required) |
 | Classic Carioca building façade | + (plus, not required) |
 | High ceilings | + (plus, not required) |
 
 These preferences MUST NOT reject a listing on their own; they adjust its ranking. Their weights are subject to learning (§7).
+
+- **Large bedroom / large living room (decision O-1):**
+  - They improve ranking when the evidence shows large rooms.
+  - A listing is **never excluded, and never placed in Needs verification,** because its rooms aren't demonstrably large or because room size is unknown.
+  - No minimum room dimensions are defined; what "large" means is deferred (Q-C2).
+- Unattractive marble moved from this table to hard requirement H12 (decision O-2).
 
 ---
 
@@ -255,7 +271,7 @@ Each delivered listing card includes, **whenever available** (and marks each fie
 - Floor
 - Furnishing status
 - Pet policy
-- Approximate walking distance to the beach
+- Beach walking time from pedestrian routing (§4.1), or "unknown" with the reason; never approximated
 - Street/address or approximate location
 - Original listing website
 - Direct listing URL
@@ -302,8 +318,12 @@ Scout MUST maintain these as distinct, separately stored categories:
 Rules:
 
 - Inferred behavior MUST NOT alter Layer 1. If inference suggests a hard constraint may be wrong, Scout MAY ask the user, but MUST NOT change it silently.
+- **Criteria protection (user clarification, 2026-12-01):** the apartment criteria are protected by explicit user approval.
+  - Moving a criterion **between layers in either direction** (hard → soft or soft → hard), adding or removing a hard requirement, or changing its parameters requires an explicit, user-confirmed change.
+  - Neither Claude nor automatic preference learning may make or apply such a change.
+  - Configurability exists only so that *user-approved* changes need no code change; it does not authorize anyone else to change criteria.
 - Explicit changes to hard constraints MUST be recorded with: previous value, new value, effective date, and the user message that caused it.
-- Precedence (highest first): temporary instructions (in scope) → explicit overrides → hard constraints / soft preferences as currently defined → learned preferences. Conflicts MUST be resolvable and explainable. (Exact precedence between a temporary instruction and a hard constraint is Q-L2.)
+- Precedence (highest first): temporary instructions (in scope) → explicit overrides → hard constraints / soft preferences as currently defined → learned preferences. Conflicts MUST be resolvable and explainable. A temporary instruction can't relax a hard constraint without explicit confirmation (Q-L2 resolved, A14).
 - Every preference entry SHOULD record: source (stated / inferred), evidence (linked feedback/listings), confidence, created/updated timestamps, and status (active / expired / superseded).
 
 ### 7.4 Feedback types
@@ -353,7 +373,8 @@ Scout MUST maintain persistent listing history and SHOULD eventually detect:
 | Reposted listing | Recognized as the same apartment |
 | Price change | Recorded with history; MAY be surfaced as an update rather than a new discovery (policy Q-D2) |
 | Removed listing | Marked removed/unavailable with the date last seen |
-| Previously rejected (by Scout or by user) | Not re-sent unless something material changes (policy Q-D2) |
+| Rejected **by the user** | **Never re-sent automatically**, even after a price change, a repost or a cross-site duplicate (decision O-3). Only an explicit user request to reconsider it can bring it back. Its rejection history is preserved permanently |
+| Rejected by Scout's rules | Re-delivered only if a change makes it meaningfully more relevant (eligibility, qualification or ranking; A15) |
 | Saved / expressed interest | Tracked; status retrievable by the frontend |
 
 Duplicate matching MUST be conservative and explainable (record why two listings were considered the same and the confidence).
@@ -481,6 +502,10 @@ The system is not considered correct unless:
 13. All discoveries, cards, run summaries, feedback and preference updates are stored server-side and retrievable by the frontend after any period offline (catch-up works).
 14. No user-facing content is sent through email, WhatsApp, Telegram, SMS or any external messaging service; device notifications, if any, carry no listing content.
 15. No automated request is made to a source without a permitting registry entry (§10A); user-submitted links to such sources are never fetched automatically.
+16. No apartment rejected by the user is ever re-delivered without the user's explicit request, including after price changes, reposts or cross-site duplicates.
+17. No listing is excluded, or placed in Needs verification, solely because room size is not demonstrably large.
+18. No beach walking time is shown or used unless computed by pedestrian routing from a sufficiently precise address; otherwise it is `unknown`.
+19. No criterion changes layer (hard ↔ soft), and no hard requirement is added, removed or re-parameterized, without an explicit, user-confirmed change.
 
 ---
 
@@ -488,16 +513,16 @@ The system is not considered correct unless:
 
 ### Criteria clarification (user decisions)
 - ~~**Q-C1**~~ **Resolved (user, 2026-12-01):** exactly one bedroom; studios and 2-bedroom units are excluded (consistent with H1).
-- **Q-C2** How should "large bedroom" and "large living room" be measured? (Minimum m² per room when stated? Photo-based judgment? Ratio of total area?)
-- **Q-C3** Which parts of Copacabana count as "privileged/desirable"? A user-curated allowlist/denylist of streets or segments (e.g., by *Posto*, by block, beach-front vs. inner streets) would be far more reliable than inference. Does Leme count?
-- **Q-C4** How is "< 5-minute walk" operationalized? (e.g., walking-route distance ≤ ~400 m to the nearest beach access point, computed by which method?)
+- **Q-C2 — Deferred (user, 2026-12-01):** what "large" means for the bedroom and living room. Now soft preferences (O-1). No numeric definition may be invented; until defined, room size only affects ranking through recorded evidence.
+- **Q-C3 — Deferred (user, 2026-12-01):** which parts of Copacabana count as desirable. The user will provide an approved-streets list in a later criteria-refinement step. Scout MUST NOT invent one; until it exists, location desirability is `unknown`.
+- ~~**Q-C4**~~ **Resolved (O-4, 2026-12-01):** actual pedestrian routing from the building entrance or best address point to a practical public beach access point, strictly < 5 minutes; otherwise `unknown`, never estimated (§4.1). **Remaining parameter needing approval:** the walking pace used to turn route length into time.
 - ~~**Q-C5**~~ **Resolved (D9):** mandatory recurring rental charges, including mandatory fire insurance and service fees, are included (§4.2).
 - **Q-C6** "Semi-furnished": precisely which items are acceptable outside the kitchen (e.g., built-in wardrobes, AC units, light fixtures)?
-- **Q-C7** What does "ugly marble" mean concretely — all marble, or specific dated styles/colors?
+- **Q-C7 — Partly resolved (O-2):** unattractive marble is a hard exclusion when clearly identifiable; otherwise `unknown` (§4.3 H12). Still open: what "unattractive" means concretely (e.g. specific dated styles or colours). Until defined, it is a visual judgement with recorded confidence, and anything not confident is `unknown`.
 
 ### Policy decisions
 - ~~**Q-P1**~~ **Resolved (D3):** yes, only in a separate Needs verification category, never as Qualified (§5.3).
-- ~~**Q-D2**~~ **Resolved (A15):** only when the change makes the apartment meaningfully more relevant (eligibility, qualification or ranking). See `SCOUT_ARCHITECTURE.md` §6.4. Whether apartments the user rejected may ever re-surface is still open (architecture O-3).
+- ~~**Q-D2**~~ **Resolved (A15):** only when the change makes the apartment meaningfully more relevant (eligibility, qualification or ranking). See `SCOUT_ARCHITECTURE.md` §6.4. Apartments the user rejected never re-surface automatically (O-3).
 - ~~**Q-L2**~~ **Resolved (A14):** a temporary instruction can't relax a permanent hard requirement without explicit confirmation.
 - ~~**Q-O3**~~ **Resolved:** every run posts a summary in the conversation (§6.2). Device notifications are optional and content-free (§6.4).
 
@@ -535,3 +560,4 @@ The system is not considered correct unless:
 | 2026-12-01 | Initial specification created (Phase 01). | User's Phase 01 project definition |
 | 2026-12-01 | Phase 02 amendments: chat-only communication with persistent in-app delivery and catch-up (§2, §6, §11); separate Qualified / Needs verification categories (§5.3); budget includes mandatory recurring charges (§4.2); user-submitted listings via chat, including screenshots (§7.6); source access policy (§10A); non-goals and acceptance criteria updated (§12, §13); Q-C5, Q-P1, Q-O3, Q-S1, Q-S2 resolved. | User decisions D1–D11, P3-1–P3-6 |
 | 2026-12-01 | Open questions Q-C1, Q-D2, Q-L2, Q-O2 marked resolved per Phase 03 review (no criteria changed). | User decisions A5, A14, A15 and criteria restatement |
+| 2026-12-01 | Criteria decisions: H2/H4 (large bedroom/living room) reclassified as soft preferences (O-1); H12 added: unattractive marble is a hard exclusion when clearly identifiable, otherwise unknown (O-2); user-rejected apartments never re-surface automatically (O-3, §8); beach rule defined as pedestrian routing < 5 min, never estimated (O-4, §4.1); Q-C2 and Q-C3 deferred; Q-C4 resolved; Q-C7 partly resolved; criteria-protection rule added (§7.3); acceptance criteria 16–19 added. | User decisions O-1 to O-5 and clarification of 2026-12-01 |
