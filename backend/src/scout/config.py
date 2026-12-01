@@ -87,6 +87,10 @@ class Settings(BaseSettings):
     argon2_memory_kib: int = Field(65536, ge=8, le=1048576)
     argon2_parallelism: int = Field(4, ge=1, le=16)
 
+    # --- Live conversation stream (Phase 04.3, design A6) --------------------------------
+    sse_heartbeat_seconds: float = Field(15.0, ge=0.05, le=60)
+    sse_max_stream_seconds: float = Field(300.0, ge=0.1, le=3600)
+
     @field_validator("database_url", mode="after")
     @classmethod
     def _normalize_db_url(cls, value: SecretStr) -> SecretStr:

@@ -550,7 +550,7 @@ def test_security_records_are_append_only(
     for statement in (
         f"UPDATE {table} SET details = '{{}}'::jsonb",  # noqa: S608
         f"DELETE FROM {table}",  # noqa: S608
-        f"TRUNCATE {table}",
+        f"TRUNCATE {table} CASCADE",  # CASCADE gets past FK checks to the trigger
     ):
         with pytest.raises(DBAPIError, match="append-only"):
             sql(auth_settings, statement)

@@ -4,16 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime
 
+from scout.errors import ApiError
 
-class AuthError(Exception):
-    status_code = 400
+
+class AuthError(ApiError):
     code = "auth_error"
-    message = "The request could not be completed."
-
-    def __init__(self, message: str | None = None) -> None:
-        super().__init__(message or self.message)
-        if message:
-            self.message = message
 
 
 class NotAuthenticated(AuthError):

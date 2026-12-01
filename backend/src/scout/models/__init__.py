@@ -12,14 +12,26 @@ from scout.models.auth import (
     WebAuthnChallenge,
 )
 from scout.models.base import Base
+from scout.models.conversation import (
+    Conversation,
+    ConversationRead,
+    Message,
+    SecurityEventDelivery,
+    SecurityNoticeCursor,
+)
 
 __all__ = [
     "AuditLog",
     "AuthThrottle",
     "Base",
+    "Conversation",
+    "ConversationRead",
+    "Message",
     "Passkey",
     "RecoveryCode",
     "SecurityEvent",
+    "SecurityEventDelivery",
+    "SecurityNoticeCursor",
     "Session",
     "SetupToken",
     "User",

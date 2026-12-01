@@ -12,12 +12,15 @@ from fastapi.responses import JSONResponse
 
 from scout import __version__
 from scout.api.health import router as health_router
-from scout.auth.errors import AuthError, Throttled
+from scout.auth.errors import Throttled
 from scout.auth.router import router as auth_router
 from scout.auth.secrets import RecoveryCodeHasher
 from scout.clock import Clock, SystemClock
 from scout.config import Settings, get_settings
+from scout.conversation.notifier import PgNotifier, asyncpg_dsn
+from scout.conversation.router import router as conversation_router
 from scout.db import create_engine, create_sessionmaker
+from scout.errors import ApiError
 
 logger = logging.getLogger("scout")
 
@@ -29,8 +32,8 @@ def _configure_logging(settings: Settings) -> None:
     )
 
 
-async def _auth_error_handler(request: Request, exc: Exception) -> JSONResponse:
-    assert isinstance(exc, AuthError)
+async def _api_error_handler(request: Request, exc: Exception) -> JSONResponse:
+    assert isinstance(exc, ApiError)
     headers: dict[str, str] = {}
     body: dict[str, object] = {"error": exc.code, "message": exc.message}
     if isinstance(exc, Throttled):
@@ -53,11 +56,15 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         app.state.sessionmaker = create_sessionmaker(engine)
         app.state.clock = clock or SystemClock()
         app.state.recovery_hasher = RecoveryCodeHasher(settings)
+        notifier = PgNotifier(asyncpg_dsn(settings.sqlalchemy_url))
+        await notifier.start()
+        app.state.notifier = notifier
         if settings.dev_auth_token is not None:
             logger.warning("Development sign-in shortcut is ENABLED (never allowed in production)")
         try:
             yield
         finally:
+            await notifier.stop()
             await engine.dispose()
 
     app = FastAPI(
@@ -70,7 +77,8 @@ def create_app(settings: Settings | None = None, *, clock: Clock | None = None) 
         redoc_url=None,
         openapi_url=None if settings.is_production else "/openapi.json",
     )
-    app.add_exception_handler(AuthError, _auth_error_handler)
+    app.add_exception_handler(ApiError, _api_error_handler)
     app.include_router(health_router)
     app.include_router(auth_router)
+    app.include_router(conversation_router)
     return app

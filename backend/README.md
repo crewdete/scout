@@ -5,8 +5,8 @@ Backend for Scout, the personal apartment discovery agent. Requirements live in
 [`../docs/SCOUT_ARCHITECTURE.md`](../docs/SCOUT_ARCHITECTURE.md); both are the
 source of truth.
 
-**Current phase: 04.2 — authentication and account recovery** (on top of the 04.1
-foundation). Not built yet: Claude integration, the conversation module,
+**Current phase: 04.3 — the conversation** (on top of 04.1 foundation and 04.2
+authentication). Not built yet: Claude integration and AI replies, uploads,
 submissions, evaluation, routing, scheduling and source connectors.
 
 ## Implementation status
@@ -15,7 +15,12 @@ submissions, evaluation, routing, scheduling and source connectors.
 |---|---|---|
 | **04.1** | Project structure, configuration and secrets, PostgreSQL connectivity, migrations (required extensions), health endpoints, tests, development docs | **Done** |
 | **04.2** | Passkey authentication, sessions, recovery codes, recovery sessions, operator recovery, security events and audit log | **Done** |
-| 04.3+ | Conversation and messages (including surfacing security events), Claude gateway with spend cap, chat submissions, evaluation engine, preferences, scheduled discovery, Lucrum connector (fixtures only, disabled), location data and pedestrian routing (04.5, incl. the beach access-point list for your review), frontend API contract | Not started |
+| **04.3** | Persistent conversation: ordered append-only messages, duplicate-safe posting (2,000-character limit), catch-up and history, read state, live stream, exactly-once security notices | **Done** |
+| 04.4 | Claude gateway, US$ 40 spend cap, AI chat replies | Next (approved order) |
+| 04.5 | Location data, pedestrian routing, beach access-point review | Planned |
+| 04.6 | User submissions and screenshot uploads | Planned |
+| 04.7 | Evaluation engine and preferences | Planned |
+| 04.8 | Scheduled discovery; Lucrum connector (test data only, disabled) | Planned |
 
 - **CI:** a GitHub Actions workflow runs tests, lint, format and strict type checks (see "Continuous integration" below).
 - **Deferred by decision:** Dockerfile and Render service configuration. Revisited closer to production readiness; **nothing is deployed**.
@@ -38,12 +43,13 @@ backend/
 │   ├── cli.py                # operator CLI (`scout auth issue-setup-token`)
 │   ├── clock.py              # injectable clock (testable expiry/throttling)
 │   ├── auth/                 # passkeys, sessions, recovery, throttling, events
+│   ├── conversation/         # messages, notices, live stream
 │   ├── models/               # SQLAlchemy ORM models
 │   ├── api/
 │   │   ├── app.py            # FastAPI application factory
 │   │   └── health.py         # /health/live and /health/ready
 │   └── migrations/           # Alembic environment and versions
-│       └── versions/         # 0001 extensions, 0002 authentication
+│       └── versions/         # 0001 extensions, 0002 authentication, 0003 conversation
 └── tests/                    # pytest suite (unit + database tests)
 ```
 
@@ -218,6 +224,70 @@ Every setup token:
 | `SCOUT_SESSION_COOKIE_SECURE` | `true` | Must be true in production |
 | `SCOUT_DEV_AUTH_TOKEN` | *(unset)* | **Development only.** At least 32 characters; sent as `Authorization: Bearer …` and acts as a full session for the existing account. **Production configuration rejects it** |
 | `SCOUT_ARGON2_TIME_COST` / `_MEMORY_KIB` / `_PARALLELISM` | `3` / `65536` / `4` | Production minimum t ≥ 2, m ≥ 19456 KiB. Tests use lower values |
+
+## The conversation (Phase 04.3)
+
+Scout has **one persistent conversation**. Everything user-facing lives there (spec §6). In this phase it holds **your text messages** and **Scout's security notices**. Scout doesn't reply yet: AI replies arrive in 04.4.
+
+All endpoints need a **full session**; recovery sessions get 403 `full_session_required`.
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /v1/conversation` | Summary: `last_seq`, `last_seen_seq`, `unread_count` (Scout/system messages after what you've read), `max_message_length` (2000) |
+| `GET /v1/conversation/messages` | `?after_seq=N` catches up (oldest first); `?before_seq=N` pages back through history; no cursor returns the latest page. `limit` 1–200; `has_more` tells you whether to continue |
+| `POST /v1/conversation/messages` | `{text, client_msg_id}` → 201 |
+| `POST /v1/conversation/read` | `{seq}`: marks read up to `seq`; never moves backwards; a `seq` beyond the latest message → 422 |
+| `GET /v1/conversation/stream` | Live updates (Server-Sent Events) |
+
+### Rules
+
+- **Ordering:** each message's `seq` is strictly increasing with no gaps. Sequence numbers are allocated under a row lock in the same transaction as the insert.
+- **Length limit (decision 2):** your messages are 1–**2,000** characters, enforced by the API *and* the database.
+  - A longer message is rejected with 422 `message_too_long` and a message stating the length and the limit.
+  - Whitespace-only text is rejected with `message_empty`.
+  - Nothing is ever truncated or trimmed.
+- **Duplicate-safe posting:** `client_msg_id` (1–64 characters of `A–Z a–z 0–9 _ -`) is unique per conversation.
+  - Re-sending the same id and text returns the original message with 200, never a duplicate, including under concurrent retries.
+  - The same id with different text returns 409 `client_msg_id_conflict`.
+- **Permanence (decision 3):** messages can't be edited or deleted. Database triggers reject `UPDATE`, `DELETE` and `TRUNCATE`. History is kept indefinitely.
+
+### Security notices (decision 1)
+
+Each notice is short, fixed text with no secrets and no technical details. The payload contains only `security_event_id`, `event_type`, `occurred_at` and, for pauses, `paused_until`.
+
+- **Shown:**
+  - passkey added or removed;
+  - recovery code used;
+  - recovery codes regenerated;
+  - setup or operator-recovery token issued or used;
+  - session ended by revocation;
+  - **one** notice when a throttling pause begins, for passkey sign-in, recovery codes or operator recovery.
+- **Not shown:** routine sign-ins, logouts and individual failed attempts. These are still recorded in the security log.
+
+Exactly-once delivery works as follows:
+- A sweep locks a single-row cursor, reads newer security events, posts the notices, records one delivery row per event (the event id is the primary key) and advances the cursor, all in **one transaction**.
+- A crash rolls everything back; concurrent sweeps wait on the lock.
+- The sweep runs whenever the conversation, its messages or the stream are opened, and at every stream heartbeat, so pending notices are always caught up.
+
+### Live stream
+
+`GET /v1/conversation/stream` sends `text/event-stream` with:
+- `retry: 3000` on connect;
+- `id: <seq>` + `event: message.created` + `data: <message JSON>` for each message;
+- `: keep-alive` comments at the heartbeat interval;
+- `event: session.ended` if your session is revoked or expires.
+
+Reconnection and delivery:
+- On reconnect, the browser's `Last-Event-ID` (or `?after_seq=`) resumes from the database after that number, so nothing is missed or repeated.
+- Streams wake on PostgreSQL `NOTIFY` when a message is committed. If the listener is unavailable, they poll at the heartbeat instead.
+- Connections close after `SCOUT_SSE_MAX_STREAM_SECONDS`, and clients reconnect.
+
+The stored conversation remains the source of truth; the stream is a convenience (design A6).
+
+| Variable | Default | Notes |
+|---|---|---|
+| `SCOUT_SSE_HEARTBEAT_SECONDS` | `15` | Keep-alive interval and polling fallback |
+| `SCOUT_SSE_MAX_STREAM_SECONDS` | `300` | Maximum stream duration before the client reconnects |
 
 ## Dependency notes
 

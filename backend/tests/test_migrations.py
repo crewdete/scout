@@ -20,7 +20,7 @@ def _load_extension_migration():  # type: ignore[no-untyped-def]
 
 
 def test_single_linear_migration_head() -> None:
-    assert expected_migration_heads() == {"0002_auth"}
+    assert expected_migration_heads() == {"0003_conversation"}
 
 
 def test_required_extensions_match_verified_render_support() -> None:
@@ -93,7 +93,7 @@ async def test_round_trip_downgrade_and_upgrade(
         migrated_db.upgrade("head")
         status = await check_database(engine)
         assert status.migrations_current is True
-        assert status.current_revisions == frozenset({"0002_auth"})
+        assert status.current_revisions == frozenset({"0003_conversation"})
     finally:
         await engine.dispose()
 
