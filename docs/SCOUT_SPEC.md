@@ -487,7 +487,7 @@ The system is not considered correct unless:
 ## 14. Open Questions for the Next Phase
 
 ### Criteria clarification (user decisions)
-- **Q-C1** Do studios (*conjugado*/*kitchenette*) or 2-bedroom units with one room used as an office ever qualify, or strictly 1 bedroom?
+- ~~**Q-C1**~~ **Resolved (user, 2026-12-01):** exactly one bedroom; studios and 2-bedroom units are excluded (consistent with H1).
 - **Q-C2** How should "large bedroom" and "large living room" be measured? (Minimum m² per room when stated? Photo-based judgment? Ratio of total area?)
 - **Q-C3** Which parts of Copacabana count as "privileged/desirable"? A user-curated allowlist/denylist of streets or segments (e.g., by *Posto*, by block, beach-front vs. inner streets) would be far more reliable than inference. Does Leme count?
 - **Q-C4** How is "< 5-minute walk" operationalized? (e.g., walking-route distance ≤ ~400 m to the nearest beach access point, computed by which method?)
@@ -497,8 +497,8 @@ The system is not considered correct unless:
 
 ### Policy decisions
 - ~~**Q-P1**~~ **Resolved (D3):** yes, only in a separate Needs verification category, never as Qualified (§5.3).
-- **Q-D2** Should price drops or material changes on previously rejected/sent listings be surfaced again?
-- **Q-L2** Can a temporary instruction relax a hard constraint for one search, or must hard constraints always win?
+- ~~**Q-D2**~~ **Resolved (A15):** only when the change makes the apartment meaningfully more relevant (eligibility, qualification or ranking). See `SCOUT_ARCHITECTURE.md` §6.4. Whether apartments the user rejected may ever re-surface is still open (architecture O-3).
+- ~~**Q-L2**~~ **Resolved (A14):** a temporary instruction can't relax a permanent hard requirement without explicit confirmation.
 - ~~**Q-O3**~~ **Resolved:** every run posts a summary in the conversation (§6.2). Device notifications are optional and content-free (§6.4).
 
 ### Sources & legality
@@ -515,7 +515,7 @@ The system is not considered correct unless:
 - **Q-T5** Image analysis of user-submitted screenshots (extraction accuracy, provenance marking, storage and retention of uploaded images).
 - **Q-A2** Authentication approach for a single-user system.
 - **Q-O1** Operational observability for failed runs (system-health monitoring for the operator; user-facing failures are reported in the conversation, §6.2).
-- **Q-O2** Catch-up policy for missed scheduled runs.
+- ~~**Q-O2**~~ **Resolved (A5):** a missed run is caught up within 4 hours; otherwise it is skipped and reported in the conversation.
 - **Q-B1** Budget for hosting and third-party APIs.
 
 ---
@@ -534,3 +534,4 @@ The system is not considered correct unless:
 |---|---|---|
 | 2026-12-01 | Initial specification created (Phase 01). | User's Phase 01 project definition |
 | 2026-12-01 | Phase 02 amendments: chat-only communication with persistent in-app delivery and catch-up (§2, §6, §11); separate Qualified / Needs verification categories (§5.3); budget includes mandatory recurring charges (§4.2); user-submitted listings via chat, including screenshots (§7.6); source access policy (§10A); non-goals and acceptance criteria updated (§12, §13); Q-C5, Q-P1, Q-O3, Q-S1, Q-S2 resolved. | User decisions D1–D11, P3-1–P3-6 |
+| 2026-12-01 | Open questions Q-C1, Q-D2, Q-L2, Q-O2 marked resolved per Phase 03 review (no criteria changed). | User decisions A5, A14, A15 and criteria restatement |

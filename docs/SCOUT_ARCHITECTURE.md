@@ -1,11 +1,11 @@
 # Scout — Phase 03: Backend Architecture & Technology Decisions
 
-**Status:** Architecture proposal for user approval. **Nothing has been implemented, installed or deployed.**
-**Date:** 2026-12-01
+**Status:** Architecture **approved** (decisions A1–A15 recorded in §12), with the additions requested on review: passkey recovery, Render verification, US$ 40 Claude spend cap, and the re-surfacing rule. **Nothing has been implemented, installed or deployed.**
+**Date:** 2026-12-01 (revised the same day after review)
 **Source of truth for requirements:** [`SCOUT_SPEC.md`](./SCOUT_SPEC.md) (amended after Phase 02). This document designs *how*; the spec defines *what*.
 **Related:** [`SCOUT_SOURCE_RESEARCH.md`](./SCOUT_SOURCE_RESEARCH.md) (approved sources and access rules).
 
-Each major decision is written as a short decision record: **context → options → trade-offs → recommendation**. Items marked **[DECISION]** need your approval. Everything else is a recommendation that will be followed unless you object.
+Each major decision is written as a short decision record: **context → options → trade-offs → recommendation**. All decisions were reviewed on 2026-12-01; their status and the remaining open questions are in §12.
 
 ---
 
@@ -92,7 +92,7 @@ The domain core (`evaluation`, dedup logic in `listings`, `preferences` rules) h
 | TypeScript / Node (Fastify or NestJS + Zod) | Same language as the likely frontend; good Anthropic SDK; Zod structured outputs | Weaker geo and imaging ecosystem; shared types are less valuable when the frontend is a separate project and repository |
 | Go | Fast, simple deployment | Thinner AI, geo and parsing ecosystem; more boilerplate for validation |
 
-**Recommendation: Python + FastAPI + Pydantic v2 + SQLAlchemy 2 (async) + Alembic migrations.** The frontend gets a generated, typed client from the OpenAPI contract, which removes TypeScript's main advantage.
+**Approved (A1): Python + FastAPI + Pydantic v2 + SQLAlchemy 2 (async) + Alembic migrations.** The frontend gets a generated, typed client from the OpenAPI contract, which removes TypeScript's main advantage.
 
 ### 1.4 Decision: monolith vs. services
 
@@ -110,7 +110,7 @@ A **modular monolith**: one repository, one container image, two process types (
 | SQLite (+ SpatiaLite) | Zero cost, trivially simple | Backups and file-volume handling on PaaS are awkward; no NOTIFY; weaker concurrent writes between API and worker; spatial extension friction |
 | Document DB (MongoDB, Firestore) | Flexible schema | Weak at the relational history and audit Scout needs; no geo/trigram parity; vendor lock-in |
 
-**Recommendation: PostgreSQL with PostGIS and pg_trgm.** It is also the job queue (§3.3), so only one stateful service needs operating.
+**Approved (A2): PostgreSQL with PostGIS and pg_trgm** (extension support verified on Render, §9.5.1). It is also the job queue (§3.3), so only one stateful service needs operating.
 
 ### 2.2 Decision: object storage (user uploads, backups)
 
@@ -120,7 +120,7 @@ A **modular monolith**: one repository, one container image, two process types (
 | Provider-bundled storage (Render disk, Supabase Storage) | Fewer accounts | Disks are not object storage (backups are awkward); Supabase extra storage is about 8× R2's price |
 | Postgres `bytea` | One system | Bloats backups and the DB; poor for images |
 
-**Recommendation: R2** (or any S3-compatible store), with a **private bucket**, served only through short-lived signed URLs.
+**Approved (A3): Cloudflare R2** (S3-compatible, so replaceable), with a **private bucket**, served only through short-lived signed URLs.
 
 - **Listing photos from third-party sites are not copied.** Scout stores their URLs, perceptual hashes and its own assessments (per Phase 02 findings).
 - User uploads are stored because they are the user's own data and the evidence for extracted fields.
@@ -134,8 +134,11 @@ Grouped by area. `id` columns are UUIDv7 (time-ordered). All timestamps are `tim
 | Table | Key columns | Notes |
 |---|---|---|
 | `users` | id, display_name, created_at | Single row in practice; modelled so data is never "global" |
-| `auth_credentials` | id, user_id, type (`passkey`, `recovery_code`), public_key / hash, sign_count, last_used_at | §9 |
-| `sessions` | id, user_id, created_at, expires_at, revoked_at, user_agent_hash | Server-side sessions |
+| `passkeys` | id, user_id, credential_id, public_key, sign_count, rp_id, nickname (e.g. "iPhone"), backup_eligible / backup_state (synced passkey flags), created_at, last_used_at, revoked_at | Several per user; tied to the host they were registered on (§9.1) |
+| `recovery_codes` | id, user_id, batch_id, code_hash (Argon2id), used_at, created_at | 10 per batch; single-use; only hashes stored (§9.1) |
+| `setup_tokens` | id, purpose (`bootstrap`, `operator_recovery`), token_hash, expires_at, used_at, created_by | One-time tokens issued by a server-side command |
+| `sessions` | id, user_id, kind (`full`, `recovery`), created_at, expires_at, revoked_at, user_agent_hash | `recovery` sessions may only manage passkeys and recovery codes |
+| `security_events` | id, user_id, type (`passkey_added`, `passkey_revoked`, `recovery_code_used`, `codes_regenerated`, `login_failed_burst`, `setup_token_used`), at, details | Each event also appears as a system message in the conversation |
 | `conversations` | id, user_id, created_at | **One per user** (unique on user_id), per the single-conversation requirement |
 | `messages` | id, conversation_id, **seq** (bigint, strictly increasing per conversation), author (`user`, `scout`, `system`), kind, body (text/markdown), payload (JSONB, typed per kind), created_at, client_msg_id (idempotency key for user posts), reply_to_message_id | `kind` ∈ `text`, `submission`, `submission_result`, `discovery_batch`, `run_summary`, `preference_proposal`, `preference_applied`, `card_action_ack`, `error_notice`. Unique (conversation_id, seq); unique (conversation_id, client_msg_id) |
 | `message_cards` | message_id, apartment_id, category (`qualified`, `needs_verification`, `reference`), card_snapshot (JSONB), position | The card **as shown at that time** (prices, fields, provenance), so history stays accurate after later changes |
@@ -184,14 +187,17 @@ Grouped by area. `id` columns are UUIDv7 (time-ordered). All timestamps are `tim
 | `media` | id, user_id, storage_key, mime, bytes, sha256, width, height, phash, exif_stripped (bool), created_at, retention_until | User uploads |
 | `jobs` | id, queue, kind, payload, run_at, attempts, max_attempts, locked_by, locked_at, last_error, status, dedupe_key (unique) | Postgres queue (§3.3) |
 | `audit_log` | id, actor (`user`, `scout`, `system`), action, entity, entity_id, before, after, at | Security- and preference-relevant actions |
+| `llm_budget_periods` | period (YYYY-MM, America/Sao_Paulo calendar month), cap_usd (default **40.00**), safety_margin_usd, spent_usd, reserved_usd, thresholds_notified (array), cap_changed_by / at | One row per month; the cap is enforced against this row (§10.2) |
+| `llm_calls` | id, period, role (`chat`, `extraction`, `photo_assessment`, `feedback_features`, `digest`), priority_tier (1–3), model, status (`reserved`, `settled`, `released`, `denied`), estimated_max_usd, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, actual_usd, price_table_version, related entity, created_at | Ledger of every Claude call, including denials |
+| `llm_price_table` | version, model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, effective_from | Prices are configuration, not code |
 | `geo_streets`, `geo_street_segments`, `geo_beach_access`, `geo_area_ratings` | geometry, names (with normalized variants), walking distance to the nearest beach access per segment, desirability rating (user-curated), data source and licence | Reference data (§7.4) |
 
-### 2.4 Retention (proposed; [DECISION] in §12)
+### 2.4 Retention (approved, A12)
 
 | Data | Retention |
 |---|---|
-| Conversation, apartments, preferences, audit | Kept indefinitely (user's history) |
-| User-uploaded screenshots | Kept while the apartment is active plus 12 months; deletable on request |
+| Conversation, apartments, listing history, preferences, audit | Kept indefinitely (user's history) |
+| User-uploaded screenshots | Kept while the listing is active plus 12 months after it becomes inactive (removed, rejected or otherwise closed); deletable on request |
 | Raw fetched pages (if the legal review allows storing them) | Short (e.g. 30 days) for debugging; extracted fields are kept |
 
 ---
@@ -213,13 +219,15 @@ Grouped by area. `id` columns are UUIDv7 (time-ordered). All timestamps are `tim
 | Managed workflow services (Cloud Scheduler + Cloud Run, Temporal, Inngest) | Very reliable, observability | More vendors, more cost or complexity than needed |
 | Claude Managed Agents scheduled deployments | No scheduler to host | Discovery is a deterministic workflow, not an open-ended agent; DB writes would round-trip through custom tools; adds beta dependency and per-session runtime cost |
 
-**Recommendation: heartbeat + DB slot logic.** The heartbeat runs `scout tick` every 15 minutes (as a platform cron job, or by enqueueing a `tick` job).
+**Approved (A5): heartbeat + DB slot logic.** The heartbeat runs `scout tick` every 15 minutes (as a platform cron job, or by enqueueing a `tick` job).
+
+Render cron schedules are interpreted **in UTC only** ("All day and time ranges use UTC" — Render docs). This is why the heartbeat (`*/15 * * * *`) does not encode the Rio times. The application converts to America/Sao_Paulo itself.
 
 1. `tick` computes the current local time in America/Sao_Paulo and the slots for today (`morning` = 08:00, `afternoon` = 16:00), and for yesterday's afternoon (catch-up).
 2. For each slot whose time has passed and that has no `discovery_runs` row:
    - `INSERT … ON CONFLICT DO NOTHING` (unique on slot_date + slot).
    - Only the inserter enqueues the run job, so no duplicates are possible.
-3. **Catch-up policy (proposed default for spec Q-O2):**
+3. **Catch-up policy (approved, A5; resolves spec Q-O2):**
    - If a slot is detected **within 4 hours** after its time, it runs late, marked `trigger = catch_up`.
    - Later than that, it is recorded as `skipped`, and the next run summary says so.
    - The next regular run covers anything new anyway.
@@ -237,9 +245,11 @@ discovery_run(slot)
  │    └─ write listing_sources + listing_observations (append-only)
  ├─ detect removals (active listings not seen for N consecutive successful runs → `removed`)
  ├─ normalize → dedup/merge (§6) → resolve field values
- ├─ photo assessment for new or changed apartments only (cached by photo hash set)
+ ├─ photo assessment for new or changed apartments only (cached by photo hash set; subject to the spend cap, §10.2;
+│    if deferred, the photo-dependent requirements stay `unknown` → Needs verification, never `pass`)
  ├─ re-evaluate affected apartments + any apartment whose profile version changed since last evaluation
  ├─ curate: qualified (≤ 5, quality bar) + needs_verification (strong candidates only), excluding already delivered
+ │    unless the re-surfacing rule (§6.4) allows it
  └─ in ONE transaction: insert discovery_batch message (+ message_cards) and run_summary message,
     delivery_records, update run status → then NOTIFY (see §4)
 ```
@@ -254,7 +264,7 @@ discovery_run(slot)
 | Redis + Celery / RQ / Arq | Mature | Another stateful service to pay for, back up and secure |
 | Cloud task services | Managed | Vendor lock-in; more moving parts |
 
-**Recommendation: Postgres-backed queue.**
+**Approved (A2): Postgres-backed queue.**
 - Jobs: `analyze_submission`, `discovery_run`, `assess_photos`, `reevaluate_apartment`, `recheck_source_compliance` (weekly), `backup_export` (nightly), `expire_temporary_preferences`.
 - Retries use exponential backoff and a dead-letter status. Failures are surfaced in the conversation only when they affect the user (e.g. a submission failed to analyse).
 
@@ -276,7 +286,7 @@ discovery_run(slot)
 | **Catch-up REST + Server-Sent Events (SSE) for live updates** | SSE is one-directional server→client over plain HTTP, auto-reconnects, supports `Last-Event-ID` (= last `seq`), works through proxies and CDNs; user→server goes over normal REST POSTs | One long-lived connection per open client (trivial for one user) |
 | WebSockets | Bidirectional | More complex (reconnect, auth, proxies); bidirectionality isn't needed |
 
-**Recommendation: REST catch-up as the contract, SSE as an optional accelerator.**
+**Approved (A6): REST catch-up as the contract, SSE as an optional accelerator.**
 
 1. **On app open:** `GET /v1/conversation/messages?after_seq={last_seen}` returns everything missed, including discoveries from runs that happened while the app was closed. History scrolls backwards with `before_seq`.
 2. **While open:** `GET /v1/conversation/stream` (SSE).
@@ -353,7 +363,12 @@ analyze_submission
 
 ### 5.4 Decision: models for perception and conversation
 
-**[DECISION]** All three Claude roles support vision and structured outputs. Current models and list prices per million tokens (input / output):
+**Approved (A8): Claude Opus 5.5 for all three roles initially**, under the US$ 40/month cap (§10.2) with usage monitoring.
+- **No silent model switching.** The model per role is explicit configuration. Changing it requires a code or config change that you approve.
+- The budget logic **never downgrades the model** to save money; it defers or stops calls instead (§10.2).
+- Adopting a cheaper model for any role requires a measured comparison on the evaluation set (§10.3) **and** your approval.
+
+All three Claude roles support vision and structured outputs. Current models and list prices per million tokens (input / output):
 
 | Model | ID | Price |
 |---|---|---|
@@ -377,7 +392,7 @@ analyze_submission
 | **Claude Messages API + tool use, loop hosted in Scout's backend** | Every tool is a function on Scout's own database, so they are executed in-process with direct validation and transactions. Scout's `messages` table stays the single source of truth for the conversation (no second copy of the history stored elsewhere). Full control over guardrails such as the hard-constraint confirmation flow and over context assembly (profile, recent history, relevant apartments). No beta dependency; no per-session runtime fee | Scout owns the tool loop (small; the SDK's tool runner covers it) |
 | Claude Managed Agents (beta) | Anthropic hosts the agent loop and a sandbox; persisted, versioned agent configs; built-in scheduling | Scout needs no sandbox (no code execution or files). All tools would be custom tools round-tripping to Scout's backend anyway. Session history would be duplicated outside Scout's database. Beta status; session runtime billed on top of tokens |
 
-**Recommendation: Messages API with tool use, loop hosted in the backend.** Managed Agents is Anthropic's default suggestion for agents and remains a valid alternative; switching later is contained within the `chat_agent` module. **[DECISION]** in §12.
+**Approved (A7): Messages API with tool use, loop hosted in Scout's backend.** Scout's conversation logic and history stay in Scout's own backend and database.
 
 **Chat tools** (all strict-schema, validated by code before acting):
 
@@ -429,9 +444,7 @@ analyze_submission
 ### 6.2 Reposts, price changes and removals
 
 - **Repost:** a new `listing_source` (new external id) that matches an existing apartment. Recorded as event `reposted`; not a new discovery.
-- **Price change:** any change in rent, condo, IPTU or mandatory charges between observations adds a `price_history` row and an event `price_changed`, and triggers re-evaluation.
-  - A listing that becomes Qualified **because** of a price drop is delivered once, with the reason `became_qualified` / `price_drop`.
-  - Whether to surface price drops on previously rejected apartments in general is spec Q-D2 (proposed default: surface only if the outcome changes).
+- **Price change:** any change in rent, condo, IPTU or mandatory charges between observations adds a `price_history` row and an event `price_changed`, and triggers re-evaluation. Whether the change is **delivered** as a discovery is decided only by the re-surfacing rule (§6.4).
 - **Removal:** for automated sources, a listing absent for 2 consecutive *successful* runs of that source becomes `removed`. A failed run doesn't count, to avoid false removals. User-submitted listings can't be auto-detected as removed (Scout doesn't fetch them), so they stay `unknown` until you say otherwise.
 
 ### 6.3 Statuses (three independent dimensions)
@@ -444,6 +457,23 @@ analyze_submission
 
 Keeping them separate avoids the classic bug where a user's "saved" is overwritten by a pipeline status.
 
+### 6.4 Re-surfacing rule (approved with clarification, A15; resolves spec Q-D2)
+
+An apartment that was already delivered, or already known, appears again in a discovery batch **only** when the change makes it meaningfully more relevant. Every check is deterministic and recorded as `delivery_records.reason`.
+
+| Trigger | Re-surfaces? |
+|---|---|
+| **Eligibility improves:** outcome moves `rejected` → `needs_verification` or `qualified` (e.g. a price drop brings the total under R$ 6,000) | Yes: reason `eligibility_changed` |
+| **Qualification improves:** `needs_verification` → `qualified` (missing data verified or stated by you) | Yes: reason `became_qualified` |
+| **Ranking improves materially:** the apartment was qualified but not delivered (below the quality bar, or outside the top 5), and its new score places it in the current top-5 qualified selection **and** clears the quality bar | Yes: reason `rank_improved` |
+| **Ranking of an already-delivered qualified apartment rises** | Only if the score gain is at least the configured **minimum relevance gain** *and* the cooldown has passed: reason `more_relevant` |
+| Any other change (small price drops, cosmetic edits, a repost with the same terms, a change that doesn't move outcome or rank) | **No.** Recorded in the apartment's history and shown on its card ("price changed on <date>"), but not delivered |
+
+Guards against repetition:
+- **Cooldown:** an apartment re-surfaces at most once per cooldown period (configurable), except for eligibility or qualification improvements.
+- **Apartments you rejected** are never re-surfaced automatically. Scout may mention a material change only when you ask about that apartment. (Proposed default; see §12, open question O-3.)
+- **Configurable parameters:** the minimum relevance gain and the cooldown length are configuration values. Initial values are set during implementation and tuned with your feedback. They are delivery-noise controls, not apartment criteria.
+
 ---
 
 ## 7. Evaluation engine (hard constraints, budget, geo, scoring)
@@ -451,9 +481,12 @@ Keeping them separate avoids the classic bug where a user's "saved" is overwritt
 ### 7.1 Hard constraints
 
 - H1–H11 (spec §4.3) are pure functions over resolved field values plus the active profile version. Each returns `pass`, `fail` or `unknown`, with evidence.
-- **Subjective constraints** ("large bedroom", "modern interior", "good light", "clean") use photo-assessment outputs with confidence thresholds:
+- **Criteria are data, not code.** Whether a requirement is a hard constraint or a soft preference, and its parameters, come from the preference profile (seeded from the spec). The engine treats any criterion as hard or soft without code changes, and the architecture takes no position on which criteria are hard. See §7.5 for the established criteria and two wording differences that need your confirmation.
+- **Bedrooms (confirmed):** exactly one bedroom. Studios/*conjugados* and 2-bedroom apartments fail. Resolves spec Q-C1.
+- **Subjective constraints** ("modern interior", "good light", "clean", and room size or marble where they are judged from photos) use photo-assessment outputs with confidence thresholds:
   - low confidence or no photos → `unknown`, never `pass`;
   - a clear negative → `fail`, with the evidence photos cited.
+- **"Large" bedroom and living room:** there is no measurable definition yet, by your decision. Until one exists, photo-based judgement is reported as an assessment with confidence; no numeric threshold is invented.
 
 ### 7.2 Budget (D9)
 
@@ -484,12 +517,29 @@ score = Σ weight_i × feature_i
 | Public Nominatim + routing services per listing | Free | Usage policies forbid heavy or automated use; availability not guaranteed |
 | **Precomputed Copacabana reference dataset from OpenStreetMap, plus a user-curated desirability layer** | Copacabana is small (a few dozen streets): beach access points and street segments with walking distance to the nearest access are computed **once, offline**; deterministic, free, fast, no per-listing third-party calls; stays transparent ("street segment estimate") | Building-number precision depends on OSM address coverage; needs ODbL attribution; a one-time data preparation step |
 
-**Recommendation: the precomputed OSM-derived dataset.**
+**Approved (A11): the precomputed OSM-derived dataset, combined with your approved-streets list.**
+- How "less than five minutes walking" converts into a distance or route threshold is a configured parameter **still awaiting your confirmation**. Scout does not invent it (open question O-4).
+- Until the approved-streets list exists, the location-desirability check returns `unknown` for every listing. No street is assumed desirable or undesirable.
 - Listing addresses are matched to a street, a segment (when a number is present) and a walking distance, each with a precision level:
   - an exact building → **verified** distance;
   - street level only → **estimated** distance, using the range across the street's segments; if even the street's best segment exceeds the 5-minute limit, the constraint fails.
 - The "desirable areas" layer is **your** curated input (spec Q-C3). Scout never invents safety claims.
 - A paid geocoder can be added later as an optional adapter, if address precision proves insufficient.
+
+### 7.5 Established criteria and how the engine treats them
+
+The criteria themselves are defined in `SCOUT_SPEC.md` §4 and are **not changed by this document**. Your Phase 03 review restated these established decisions:
+
+| Restated decision (review of 2026-12-01) | Spec | Engine treatment |
+|---|---|---|
+| Exactly one bedroom; studios and 2-bedroom apartments excluded | H1 | Hard: `bedrooms == 1`, studio/conjugado → fail |
+| Minimum 60 m² | H3 | Hard: area ≥ 60 m²; area type (útil/total) recorded |
+| Less than five minutes' walking distance from the beach | H11 | Hard; distance conversion pending (O-4) |
+| Unfurnished or semi-furnished; no pre-furnished living room or bedroom | H9 | Hard; per-room furnishing from text and photos, unknown if not visible |
+| Large bedroom and living room are **preferred** | Spec lists "Large bedroom" (H2) and "Large living room" (H4) as **non-negotiable** | **Wording difference, needs your confirmation (O-1).** Until confirmed, the seed profile follows the spec (hard). Note the consequence: with no measurable definition, a hard "large" requirement can only pass on a confident photo judgement; otherwise it is `unknown`, and the listing stays in Needs verification |
+| Unattractive marble flooring or finishes are **unacceptable** | Spec lists "No ugly marble" under aesthetic **preferences** (soft, §4.4) | **Wording difference, needs your confirmation (O-2).** Until confirmed, the seed profile follows the spec (strong negative preference). If confirmed as hard, the same photo-confidence rule applies (`unknown` when not visible) |
+
+Both differences are a one-line change to the seed profile once you confirm. They are recorded as an explicit, dated change to the spec and profile; nothing is changed silently.
 
 ---
 
@@ -527,7 +577,7 @@ user message ──► chat agent (Claude) ──► tool call: record_feedback 
 3. **Only user-authored messages can originate a proposal that touches hard constraints.** The change set must reference an `origin_message_id` with `author = user`. Content derived from listings, screenshots or fetched pages is tagged untrusted and can never be an origin.
 4. **Inferred learning never touches hard constraints.** The learned-preference engine writes only `learned`-layer items with bounded weights (e.g. |w| ≤ 0.5 of the corresponding soft weight). If behaviour repeatedly contradicts a hard constraint (e.g. you save listings over budget), Scout may **ask** in the conversation. It never changes the constraint.
 5. **Proposals show a diff:** old value → new value, effective date, layer. Confirmations record `effective_from`, the confirming message or action, and a new profile version (spec §7.3).
-6. **Temporary instructions** carry an explicit scope (a date range, "next run only", or a condition) and expire automatically via a job. Whether a temporary instruction may relax a hard constraint is spec Q-L2. Proposed default: **no**, unless confirmed exactly like a hard change, with an expiry.
+6. **Temporary instructions** carry an explicit scope (a date range, "next run only", or a condition) and expire automatically via a job. **Approved (A14; resolves spec Q-L2):** a temporary instruction can't relax a permanent hard requirement unless you explicitly confirm it exactly like a hard change, with an expiry.
 
 ### 8.3 Learned preferences
 
@@ -562,12 +612,38 @@ Long-term memory lives in the database, not in the model context. If the convers
 | OAuth (Google / Apple sign-in) | No credential storage | Third-party dependency; an allowlist of one identity is needed |
 | Zero-trust proxy in front (e.g. Cloudflare Access) | No auth code; strong | Ties the frontend and API to that proxy; harder for the separate frontend project to develop against |
 
-**Recommendation: passkeys + httpOnly, Secure, SameSite=Lax session cookie**, with frontend and API on the same registrable domain (e.g. `app.<domain>` / `api.<domain>`).
-- Registration is bootstrapped once with a one-time setup token.
-- Recovery codes (hashed) as backup.
-- Sessions expire after 30 days of inactivity and can be revoked.
-- CSRF protection on state-changing requests.
-- **[DECISION]** in §12, together with the domain.
+**Approved: passkeys + httpOnly, Secure, SameSite=Lax server-side session cookie**, with recovery as described below.
+- Sessions expire after 30 days of inactivity and can be listed and revoked.
+- CSRF protection on all state-changing requests.
+
+#### 9.1.1 Account recovery (required: you must never be permanently locked out)
+
+Protection is layered. Each layer covers the failure of the one above it.
+
+| Layer | Mechanism | Covers |
+|---|---|---|
+| 1. **Synced passkeys** | Prefer a passkey stored in a synced credential manager (e.g. iCloud Keychain or Google Password Manager). It survives the loss of a single device. The backend records the authenticator's "backup eligible/state" flags so the security page shows whether each passkey is synced | Loss or replacement of one phone |
+| 2. **Second passkey** | Setup **prompts you to register at least two passkeys**, ideally in different ecosystems or a hardware security key. You can add, name and revoke passkeys at any time from a security page | Loss of a whole ecosystem account |
+| 3. **Recovery codes** | 10 single-use codes generated at setup and shown **once**, for you to store offline (password manager or paper). Only Argon2id hashes are stored. Using a code opens a **restricted recovery session** that can only register a new passkey, revoke old ones and regenerate codes. Every use is logged and announced in the conversation. Attempts are rate-limited with increasing delays | Loss of all passkeys |
+| 4. **Operator recovery (last resort)** | A server-side command (`scout auth issue-setup-token --purpose operator_recovery`) run from the hosting provider's dashboard shell creates a one-time token that expires in 30 minutes, allowing a new passkey registration. Anyone with your hosting account can do this, so the hosting, GitHub, Anthropic and Cloudflare accounts must have strong 2FA (documented as a production prerequisite) | Loss of passkeys **and** recovery codes |
+
+- **Bootstrap:** the very first passkey is registered with a one-time `bootstrap` token from the same command. Bootstrap is disabled once a passkey exists.
+- **Security events** (new passkey, passkey revoked, recovery code used, codes regenerated) are posted as system messages in your conversation. Nothing is sent externally.
+
+#### 9.1.2 Temporary development address and the custom domain (A10)
+
+Verified constraint: `onrender.com` is on the Public Suffix List [S: Render community; Render staff state it is deliberate]. Consequences:
+
+- **Each `*.onrender.com` hostname is its own site.** A frontend on `scout-app.onrender.com` and an API on `scout-api.onrender.com` would be **cross-site**. SameSite cookies would not be sent, and browsers blocking third-party cookies (Safari by default) would break login.
+- **Passkeys are bound to their relying-party ID** (the hostname). Passkeys registered on a temporary hostname do **not** work on the future custom domain.
+
+Design for the temporary phase:
+- **Serve frontend and API from one origin** on the temporary address: the API under `/api/…`, the frontend's static build under `/`. Same-origin means first-party cookies, a single passkey relying-party ID, and no CORS. How the separately developed frontend is packaged for this (served by the backend, or by a proxy) must be agreed with the frontend project (open question O-6).
+- An authentication fallback for development only (e.g. a long random development token in an environment variable), **disabled in production builds**, so frontend work isn't blocked by passkey setup.
+
+Production prerequisite (documented, **not purchased**):
+- A **custom domain** is required before production, giving a stable relying-party ID and a same-site `app.` / `api.` pair (or one origin).
+- **Migration procedure:** deploy on the new domain → sign in there with a **recovery code**, since recovery codes don't depend on the domain → register new passkeys → old-host passkeys are revoked automatically. The procedure is scripted and tested before switching.
 
 ### 9.2 Security controls
 
@@ -590,8 +666,8 @@ Long-term memory lives in the database, not in the model context. If the convers
 
 | Layer | Mechanism |
 |---|---|
-| Database (provider) | Managed Postgres daily backups and, where the plan offers it, point-in-time recovery |
-| Database (independent) | Nightly `pg_dump`, compressed and **encrypted** (age / GPG), uploaded to a separate object-store bucket; 30 daily + 12 monthly kept |
+| Database (provider, verified in Render docs) | Render continually backs up **paid** Postgres databases for point-in-time recovery: a **3-day** window on the Hobby workspace plan, **7 days** on Pro or higher; none on the Free plan. Render also offers on-demand **logical exports, retained 7 days**. Backups are stored in the database's region |
+| Database (independent, **essential** given Render's short windows) | Nightly `pg_dump`, compressed and **encrypted** (age / GPG), uploaded to a separate R2 bucket; 30 daily + 12 monthly kept |
 | Media | Object store with versioning or lifecycle rules; included in the "download my data" export |
 | Recovery drill | Scripted restore into a scratch database, run monthly by a job that reports success or failure in an ops log (and in the conversation if it fails) |
 
@@ -612,12 +688,33 @@ Target: RPO ≤ 24 h (independent dumps; better with PITR), RTO ≤ 2 h.
 
 \* Figures from public pricing pages and 2026 pricing write-ups (sources in §13). To be re-verified before you commit.
 
-**Recommendation: Render** (US region closest to Brazil, or São Paulo if offered), with:
+#### 9.5.1 Render verification (A4 condition), from Render's own documentation, read 2026-12-01
+
+| Requirement | Finding | Status |
+|---|---|---|
+| **PostGIS** | Listed as supported for **PostgreSQL 13 and later**, with no instance-type restriction noted; enabled with `CREATE EXTENSION postgis;`. The only restriction listed is for PostgreSQL 12 Starter instances, which are irrelevant to Scout. `postgis_topology`, `postgis_raster` and `postgis_tiger_geocoder` are also listed | ✅ |
+| **pg_trgm** (fuzzy text) | Supported on PostgreSQL 13+ | ✅ |
+| `unaccent`, `fuzzystrmatch` (Portuguese street-name normalization) | Supported on PostgreSQL 13+ | ✅ |
+| `btree_gist`, `pgcrypto` (constraints, UUIDs and hashing helpers) | Supported on PostgreSQL 13+ | ✅ |
+| Extension enabling | `CREATE EXTENSION` run by the database user; done in an Alembic migration | ✅ |
+| PostgreSQL version | Use the newest major version offered at creation (≥ 16). Only `pg_similarity` is unavailable on 16+, and Scout doesn't use it | ✅ |
+
+**Limitations to plan around:**
+1. **No South American region.** Render offers Oregon, Ohio, Virginia, Frankfurt and Singapore. **Use Virginia** (lowest expected latency to Rio). Every service and the database must be in the same region (separate private networks per region; a service's region can't be changed later). Data is stored in the USA; for a single user's own data this is acceptable, and it is noted for the legal review (D10).
+2. **Short built-in backup windows** (3 days on Hobby, 7 on Pro; logical exports kept 7 days), so the independent nightly encrypted dumps to R2 (§9.4) are mandatory, not optional.
+3. **PostGIS creates extra objects** (the `spatial_ref_sys` table; `topology` schema if that extension is enabled). Database migrations must exclude them from schema-diffing. Install `postgis_topology` only if needed. A community report says PostGIS objects could not be moved to a separate schema [S], so they are kept in `public`.
+4. **Cron jobs use UTC only**, are billed by run time with a **US$ 1/month minimum** per cron service, and are stopped after 12 hours. This fits the 15-minute heartbeat (§3.1).
+5. The **Free** database plan has no recovery or exports, so a **paid** database instance is required.
+6. `*.onrender.com` is a public suffix, which affects cookies and passkeys on the temporary address (§9.1.2).
+
+**Result: A4 is final.** Render meets every database requirement; the limitations above are handled in this design. Prices and plan names are re-checked at sign-up.
+
+**Hosting (approved, A4): Render, Virginia region**, with:
 - one Docker image;
 - services: `web` (API + SSE), `worker` (job consumer), `tick` cron job (every 15 min), Postgres;
 - Cloudflare R2 for media and independent backups.
 
-Everything uses standard interfaces (container, Postgres, S3), so moving to Fly, Railway or a VPS later is a configuration change, not a rewrite. **[DECISION]** in §12.
+Everything uses standard interfaces (container, Postgres, S3), so moving to Fly, Railway or a VPS later is a configuration change, not a rewrite.
 
 **Environments:**
 - `dev`: local Docker Compose (Postgres + PostGIS, MinIO as S3 stand-in).
@@ -628,7 +725,7 @@ Everything uses standard interfaces (container, Postgres, S3), so moving to Fly,
 
 ### 9.6 Lucrum connector: disabled by default (P4-3)
 
-- Built against **fixtures only** (§10.2). The default is **off**, enforced at three levels:
+- Built against **fixtures only** (§10.3). The default is **off**, enforced at three levels:
   1. A deployment flag `SOURCES_LIVE_FETCH_ENABLED=false` (default false in every environment; production cannot set it to true while item 2 holds).
   2. A registry row with `legal_status = pending_review` and `enabled = false`.
   3. An adapter guard that refuses to make any network call unless both of the above permit it, plus a test that asserts no network access occurs in the test suite.
@@ -646,23 +743,71 @@ Everything uses standard interfaces (container, Postgres, S3), so moving to Fly,
 | Hosting (Render: web + worker + cron + Postgres) | **$15–35** | §9.5 |
 | Object storage (R2) | **$0** (free tier; < 10 GB) | R2 pricing |
 | Domain | ~$1 | ~$10–15/year |
+| Claude, all roles combined | **≤ $40 hard cap** (A9; §10.2) | Estimates for typical use below |
 | Claude, chat (Opus 5.5) | **~$10–25** | ~20 turns/day; ~30k input tokens per turn, mostly cache reads ($0.20/M), ~3k fresh input ($4/M), ~1k output including thinking ($20/M) → about $0.03–0.04 per turn |
 | Claude, submission extraction (Opus 5.5) | **~$5–15** | ~3–5 submissions/day × ~5 images; about $0.05–0.10 each |
 | Claude, photo assessment (Opus 5.5) | **~$2–8** | New or changed apartments only; cached per photo set |
-| **Total** | **≈ $35–85 / month** | Claude usage is the main variable |
+| **Total** | **≈ $35–80 / month**, with Claude capped at $40 | Hosting is fixed; Claude can't exceed the cap |
 
-Cost controls:
-- A monthly **Claude spend cap** enforced in code (per-role token budgets; once reached, non-essential calls such as photo re-assessment are deferred, and Scout says so in the conversation).
-- Prompt caching; assessing each photo set once.
-- Optional cheaper models per role (§5.4, your choice).
+If typical usage runs above the cap (heavy chat months), the cap holds and lower-priority work is deferred (§10.2). Scout never overspends.
 
-### 10.2 Development and testing workflow
+### 10.2 Claude spend cap: US$ 40/month, enforced by the application (A9)
+
+**Goal:** total Claude spend in a calendar month (America/Sao_Paulo) never exceeds the cap; you can always see where it stands; and Scout degrades safely instead of failing silently.
+
+#### How the limit is enforced
+
+1. **One gateway for every Claude call.** All calls go through a single `llm_gateway` module. There is no other code path to the Anthropic SDK; a CI check fails the build if the SDK is imported elsewhere.
+2. **Reserve before calling.** For each call the gateway computes a **worst-case cost**: input tokens (counted, or conservatively estimated) × input price, plus the request's `max_tokens` × output price, ignoring cache discounts.
+   - In one database transaction (row lock on the month's `llm_budget_periods` row), it checks `spent + reserved + worst_case ≤ cap − safety_margin`.
+   - If the check passes, the amount is **reserved**; otherwise the call is **denied** and recorded.
+3. **Settle after the call** with the actual token usage the API reports and the versioned price table. The unused reservation is released. If a call fails, its reservation is released after the API confirms no charge, or is otherwise kept as spent (conservative).
+4. **Safety margin** (default US$ 2) covers price-table drift and rounding. Prices live in `llm_price_table` and are updated when Anthropic's prices change.
+5. **Bounded calls:** every role has a fixed `max_tokens`, a cap on images per call, and context trimming. That makes each worst case small and predictable (cents, not dollars).
+
+#### Priority tiers and thresholds
+
+| Tier | Calls | Allowed while month-to-date spend + reservations is… |
+|---|---|---|
+| **1 — Essential (user-initiated)** | Replying to your chat messages; analysing your submissions | ≤ 100% of the cap (minus safety margin) |
+| **2 — Important (scheduled)** | Photo assessment for **new** apartments found by runs | ≤ 85% (US$ 34) |
+| **3 — Deferrable** | Re-assessments, conversation digests, background feedback-feature extraction | ≤ 70% (US$ 28) |
+
+The thresholds are configurable. Tiers 2 and 3 stop early so the remaining budget is kept for your own messages.
+
+#### Safe behaviour when limits are reached
+
+- **Tier 3 / 2 paused:** jobs are kept as `deferred_budget` and resume automatically next month, or when you raise the cap.
+  - New apartments without a photo assessment have photo-dependent requirements set to `unknown`, so they land in **Needs verification**, never Qualified.
+  - The run summary says so.
+- **Cap reached (tier 1 denied):** Scout keeps working without Claude.
+  - History, cards, card actions (save/reject), deterministic evaluations, scheduled runs (their non-AI parts) and all data entry continue.
+  - Your chat messages and submissions are **stored**. Scout replies with a fixed system message (no Claude call), e.g. *"I've reached this month's AI budget (US$ 40). Your message is saved; I'll answer when the budget resets on 1 January, or sooner if you raise the limit."*
+  - Pending items are processed in order when the budget resets or the cap is raised.
+- **No silent model downgrade** (A8). The gateway never switches to a cheaper model to stay under the cap.
+- **Raising the cap** is an explicit, authenticated settings action (`PUT /v1/usage/cap`) with confirmation. It is audited and announced in the conversation. Scout never raises it by itself.
+
+#### Usage visibility
+
+- `GET /v1/usage`: month-to-date spend, reserved amount, remaining, cap, safety margin, breakdown by role / model / tier, call counts, denied and deferred counts, a projection to month-end at the current rate, and the reset date.
+- **In-conversation notices** (fixed text, no Claude call) when spend crosses 50%, 70%, 85% and 100%, and when deferred work resumes. These are in-app only.
+- Run summaries mention the budget whenever it affected a run.
+- `GET /v1/usage/calls?period=` for a detailed ledger, useful for later cost tuning.
+
+#### Defense in depth (optional; you set it up, Scout doesn't)
+
+- Use a **dedicated Anthropic API key** for Scout, so its usage is isolated and visible in the Anthropic Console.
+- If your Anthropic account offers a workspace-level spend limit, set it slightly above the app cap as a backstop. This is an account-console action on your side; this project creates no accounts or settings.
+
+### 10.3 Development and testing workflow
 
 - **Repository layout:** `backend/` (Python package `scout`), `backend/tests/`, `backend/fixtures/`, `docs/`, `openapi/` (generated contract, committed for the frontend team).
 - **Tooling:** `uv` (dependencies and lockfile), `ruff` (lint/format), `pyright` or `mypy` (types), `pytest`, `pytest-asyncio`, Testcontainers or Docker Compose for Postgres + PostGIS, `hypothesis` for property tests on money, budget and dedup.
 - **Test pyramid:**
-  - **Domain unit tests** (largest): constraint evaluation incl. every unknown/fail/pass path, budget arithmetic (D9), dedup scoring, state machine, preference precedence and hard-constraint guards.
+  - **Domain unit tests** (largest): constraint evaluation incl. every unknown/fail/pass path, budget arithmetic (D9), dedup scoring, state machine, preference precedence and hard-constraint guards, re-surfacing rule (§6.4).
   - **Integration tests** against a real Postgres: run idempotency (two concurrent ticks → one run), catch-up window, transaction atomicity of delivery, cursor catch-up, SSE replay from `Last-Event-ID`.
+  - **Spend-cap tests:** concurrent reservations never exceed the cap; tier thresholds; denial behaviour; deferred jobs resume; the fixed budget message when capped; no code path reaches the Anthropic SDK outside the gateway.
+  - **Auth and recovery tests:** multiple passkeys; recovery-code single use and rate limiting; recovery sessions limited to passkey management; bootstrap disabled after first registration; domain-migration procedure.
   - **API contract tests:** the OpenAPI schema is snapshot-tested; breaking changes need a version bump.
   - **Source adapter tests:** parsers run against **fixtures**. Because live collection is not allowed before the legal review, fixtures are synthetic pages that mirror the structure observed during research, unless the legal review allows storing real snapshots. A network-blocking test harness fails any test that tries to reach the internet.
   - **Claude-dependent code:** unit tests use recorded or fake responses (no API calls in CI). A separate, manually triggered **evaluation set** (e.g. 20–40 real screenshots you provide, with expected fields) measures extraction accuracy before changing models or prompts. **Runs only with your approval**, since it costs real API money.
@@ -682,42 +827,59 @@ Cost controls:
 
 ---
 
-## 12. Decisions requiring your approval (Phase 03)
+## 12. Recorded decisions and final open questions
 
-| # | Decision | Recommendation |
+### 12.1 Phase 03 decisions (user review, 2026-12-01)
+
+| # | Decision | Status |
 |---|---|---|
-| **A1** | Backend stack: Python + FastAPI + Pydantic + SQLAlchemy + Alembic | Approve |
-| **A2** | PostgreSQL (+ PostGIS, pg_trgm) as the only database **and** job queue | Approve |
-| **A3** | Cloudflare R2 (S3 API) for user uploads and independent backups | Approve |
-| **A4** | Hosting on **Render** (web + worker + 15-minute cron + managed Postgres) | Approve (alternatives in §9.5) |
-| **A5** | Scheduling via 15-minute heartbeat + DB slot logic; **catch-up within 4 h, else skip and report** (resolves spec Q-O2) | Approve |
-| **A6** | Delivery: REST catch-up as the contract, SSE as optional live stream, optional content-free Web Push later | Approve |
-| **A7** | Claude **Messages API with tool use, loop hosted in Scout's backend** (not Managed Agents) | Approve (Managed Agents remains a possible later option) |
-| **A8** | Claude **Opus 5.5** for chat, extraction and photo assessment; per-role model configurable; cheaper models only after an evaluation and only with your approval | Approve |
-| **A9** | Monthly Claude spend cap (suggest **US$ 40**, adjustable) | Set a value |
-| **A10** | Authentication with **passkeys** + session cookie; requires a **domain** you own or buy (~US$ 10–15/year) | Approve + choose domain |
-| **A11** | Location data: offline OSM-derived Copacabana dataset + your curated desirability layer | Approve |
-| **A12** | Retention: screenshots kept while the apartment is active + 12 months; conversation and history indefinitely | Approve or adjust |
-| **A13** | User statements in chat count as **verified** (shown as "stated by you") for moving Needs verification → Qualified | Approve or require stronger evidence |
-| **A14** | Temporary instructions cannot relax hard constraints unless confirmed like a hard change (proposed answer to spec Q-L2) | Approve |
-| **A15** | Price drops resurface an apartment only if its outcome changes (proposed answer to spec Q-D2) | Approve |
+| A1 | Python + FastAPI (+ Pydantic, SQLAlchemy, Alembic) | **Approved** |
+| A2 | PostgreSQL as the primary database and job queue | **Approved** |
+| A3 | Cloudflare R2 for private uploads and backups | **Approved** |
+| A4 | Render hosting | **Approved; condition met.** All required extensions are verified in Render's docs; limitations are documented in §9.5.1 (Virginia region, short built-in backup windows, UTC cron) |
+| A5 | 15-minute heartbeat; 4-hour catch-up window, otherwise skip and report | **Approved** (resolves spec Q-O2) |
+| A6 | Persistent messages, catch-up on open, live updates, optional generic device notifications | **Approved** |
+| A7 | Conversation logic and history in Scout's own backend and database (Messages API) | **Approved** |
+| A8 | Claude Opus 5.5 initially; no silent model switching; cheaper models only after testing and with your approval | **Approved** |
+| A9 | US$ 40/month Claude cap enforced by the application, with usage visibility and safe degradation | **Approved; designed in §10.2** |
+| A10 | Custom domain deferred; temporary development address; custom domain is a production prerequisite | **Approved; consequences in §9.1.2** |
+| A11 | Offline OpenStreetMap data + your approved-streets list | **Approved** (the list itself is pending) |
+| A12 | Screenshots kept while the listing is active + 12 months; conversation and history indefinitely | **Approved** |
+| A13 | Your statements recorded as "stated by you", not independently verified | **Approved** |
+| A14 | Temporary instructions can't relax permanent hard requirements without explicit confirmation | **Approved** (resolves spec Q-L2) |
+| A15 | Price drops re-surface an apartment only on meaningful relevance changes | **Approved with clarification; rule in §6.4** (resolves spec Q-D2) |
 
-### Still-open criteria questions (affect scoring, not architecture; needed before evaluation logic is finalized)
+Additional requirements from the review, and where they are addressed:
+- Passkey recovery with a second passkey and recovery codes: §9.1.1.
+- Render extension verification: §9.5.1.
+- Enforced US$ 40 cap with visibility and safe behaviour: §10.2.
+- Independence from any single source: §11.
+- Everything kept inside Scout's frontend: §4, §10.2; no external messaging anywhere in the design.
 
-From the spec, unchanged:
-- **Q-C1:** studios / 2-bedrooms?
-- **Q-C2:** how to measure "large" rooms.
-- **Q-C3:** which Copacabana streets or segments are desirable. **Needed for the location layer.** A simple list from you is enough to start.
-- **Q-C4:** confirm "5 minutes" as roughly ≤ 400 m walking distance to the nearest beach access.
-- **Q-C6:** semi-furnished details.
-- **Q-C7:** "ugly marble".
+### 12.2 Final open questions
 
-### Technical unknowns to resolve during implementation
+**Criteria (need your answer; Scout will not invent them):**
 
-- Exact current Render plan names and prices, and PostGIS availability on the chosen Postgres plan (verify at sign-up).
-- Accuracy of screenshot extraction on real QuintoAndar/ZAP screenshots (measured with the evaluation set).
-- OSM address coverage in Copacabana (determines how often distance is "estimated").
-- Whether the legal review allows storing raw page snapshots (affects fixtures and debugging).
+| # | Question | Effect until answered |
+|---|---|---|
+| **O-1** | Your review says a large bedroom and living room are **preferred**; the spec lists them as **non-negotiable** (H2, H4). Which is correct? | The seed profile follows the spec (hard). Without a measurable definition, these are `unknown` unless a confident photo judgement exists, which keeps many listings in Needs verification |
+| **O-2** | Your review says unattractive marble flooring or finishes are **unacceptable**; the spec lists "no ugly marble" as a strong **preference**. Should it become a hard requirement? | The seed profile follows the spec (strong negative preference) |
+| **O-3** | Should apartments you rejected ever re-surface automatically after a material change? | Proposed default: never automatically; Scout only mentions the change if you ask |
+| **O-4** | How should "less than five minutes walking" be measured (e.g. walking-route distance to the nearest beach access, and at what walking pace)? | No threshold invented; the configured parameter stays unset, so the beach check is `unknown` |
+| **O-5** | The approved-streets list (spec Q-C3) and any measurable definition of "large" (spec Q-C2) | Deferred to the criteria-refinement step, by your decision; location desirability is `unknown` until then |
+| — | Remaining spec criteria questions: Q-C6 (which semi-furnished items are acceptable) and Q-C7 (what counts as unattractive marble, if O-2 makes it hard) | Handled as `unknown` / photo-assessed with confidence until refined |
+
+**Technical and coordination:**
+
+| # | Question | Notes |
+|---|---|---|
+| **O-6** | How the separately developed frontend is packaged for the single-origin setup on the temporary address (served by the backend under `/`, or proxied) | Needs agreement with the frontend project; affects cookies and passkeys (§9.1.2) |
+| **O-7** | Render workspace plan: Hobby (3-day recovery window) or Pro (7-day) | The independent nightly R2 dumps make Hobby acceptable; Pro costs more. Check prices at sign-up |
+| **O-8** | Initial values for the re-surfacing parameters (minimum relevance gain, cooldown) | Set during implementation, then tuned with your feedback; not apartment criteria |
+| **O-9** | Screenshot extraction accuracy on real QuintoAndar / ZAP screenshots | Measured with the evaluation set (20–40 screenshots from you); the run costs API money and needs your approval |
+| **O-10** | OpenStreetMap address coverage in Copacabana | Decides how often the distance is "estimated" rather than exact |
+| **O-11** | Whether the legal review allows storing raw page snapshots (fixtures, debugging) and confirms US-region hosting (§9.5.1) | Part of the pre-production legal review (D10) |
+| **O-12** | Production prerequisites before go-live: custom domain, strong 2FA on the hosting/GitHub/Anthropic/Cloudflare accounts, a dedicated Anthropic API key, the legal review | Checklist, not a design question |
 
 ---
 
@@ -730,6 +892,8 @@ From the spec, unchanged:
 - Neon pricing: <https://neon.com/pricing>; Supabase pricing: <https://supabase.com/pricing>
 - Cloudflare R2 pricing: <https://developers.cloudflare.com/r2/pricing/>
 - OpenStreetMap licence (ODbL): <https://www.openstreetmap.org/copyright>
+- Render docs, read 2026-12-01 for the A4 verification: supported extensions <https://render.com/docs/postgresql-extensions>; recovery and backups <https://render.com/docs/postgresql-backups>; cron jobs <https://render.com/docs/cronjobs>; regions <https://render.com/docs/regions>
+- `onrender.com` on the Public Suffix List (cookie scope): <https://community.render.com/t/setting-samesite-attribute-for-cookies-from-different-render-domains/16868>, <https://community.render.com/t/how-to-set-cookies-in-browser-from-onrender-com/14871>; Public Suffix List: <https://publicsuffix.org/learn/>
 
 ---
 
@@ -738,3 +902,4 @@ From the spec, unchanged:
 | Date | Change |
 |---|---|
 | 2026-12-01 | Phase 03 architecture proposal created. |
+| 2026-12-01 | Review incorporated. A1–A15 recorded; Render verified (extensions OK; limitations documented: Virginia region, 3/7-day recovery windows, UTC cron); passkey recovery design added (§9.1.1); temporary-address and custom-domain constraints (§9.1.2); US$ 40 spend-cap enforcement (§10.2); re-surfacing rule (§6.4); criteria treated as data, with two wording differences flagged (§7.5); final open questions (§12.2). |
