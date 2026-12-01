@@ -190,7 +190,7 @@ Grouped by area. `id` columns are UUIDv7 (time-ordered). All timestamps are `tim
 | `llm_budget_periods` | period (YYYY-MM, America/Sao_Paulo calendar month), cap_usd (default **40.00**), safety_margin_usd, spent_usd, reserved_usd, thresholds_notified (array), cap_changed_by / at | One row per month; the cap is enforced against this row (§10.2) |
 | `llm_calls` | id, period, role (`chat`, `extraction`, `photo_assessment`, `feedback_features`, `digest`), priority_tier (1–3), model, status (`reserved`, `settled`, `released`, `denied`), estimated_max_usd, input_tokens, cache_read_tokens, cache_write_tokens, output_tokens, actual_usd, price_table_version, related entity, created_at | Ledger of every Claude call, including denials |
 | `llm_price_table` | version, model, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok, effective_from | Prices are configuration, not code |
-| `geo_extracts`, `geo_streets`, `geo_address_points`, `geo_beach_access_points`, `geo_pedestrian_routes`, `geo_area_ratings` | extract date and licence; street names (normalized variants); address points / building entrances with origin type; reviewed beach access points (approval status); per-origin route length, geometry, access point; user-approved street desirability | Reference data for pedestrian routing (§7.4). Walking **time** is computed from route length and the approved pace; never stored without one |
+| `geo_extracts`, `geo_boundaries`, `geo_streets`, `geo_address_points`, `geo_beach_access_points`, `geo_pedestrian_routes`, `street_lists` | extract and boundary sources, dates and licences; neighborhood polygons; street names (normalized variants); address points / building entrances with origin type; beach access points with approval status; per-origin route length, geometry, access point; user street lists (`preferred` = soft, `excluded` = hard), each entry with the user decision that created it | Reference data (§7.4). Walking time is derived from route length and the configured speed, and stored with the speed used |
 
 ### 2.4 Retention (approved, A12)
 
@@ -349,7 +349,8 @@ analyze_submission
  ├─ Normalization (deterministic): money parsing (R$ 1.234,56), IPTU annual→monthly, area units, street name normalization
  ├─ Consistency checks (deterministic): displayed total vs. computed sum (flag mismatches), area vs. bedrooms plausibility
  ├─ Dedup/merge (§6) → attach to existing apartment or create a new one; record listing_source (origin=user_submitted)
- ├─ Geo resolution (§7.4) → address-point match + routed beach walking time, or `unknown` with reason (never estimated)
+ ├─ Geo resolution (§7.4) → location eligibility + estimated walking time from the pedestrian route (labelled as an estimate),
+ │    or `unknown` with reason (never guessed)
  ├─ Evaluation (deterministic) → outcome + missing_requirements + score + explanation
  └─ Reply: `submission_result` message with the card, the outcome, what was extracted from where,
      what is missing, and 1–3 targeted questions ("Does the listing say whether pets are allowed?")
@@ -477,18 +478,19 @@ An apartment that was already delivered, or already known, appears again in a di
 - **Only you can reconsider it:** with the card action `Reconsider`, or by asking Scout in the chat. A chat request produces a confirmation card that you approve with a button (the same out-of-band pattern as §8.2); Scout can't reconsider on its own initiative.
 - **The rejection history is preserved:** user-status changes are append-only (`apartment_events`, type `status_changed`, with the reason and the originating message or action). Reconsidering adds a new event; it never erases the rejection.
 
-#### Proposed initial values (O-8): conservative, configurable, not permanent
+#### Initial values (O-8, approved 2026-12-01): configurable, not permanent
 
 | Parameter | Proposed initial value | Why conservative | Trade-off |
 |---|---|---|---|
 | Score scale | 0–100 (normalized per profile version) | Makes thresholds readable | — |
 | **Minimum relevance gain** for `more_relevant` | **+15 points** *and* a rise of **≥ 3 rank positions** among currently qualified apartments *and* landing in the batch's top 5 | Both an absolute and a relative test must pass, so normal score jitter (small price moves, new photos) can't trigger a repeat | A real but modest improvement won't be re-sent; you can still see it on the card and in history |
 | **Cooldown** for `more_relevant` | **30 days** per apartment | At most one ranking-based re-surfacing per month | A second genuine improvement within 30 days waits; eligibility and qualification changes bypass the cooldown |
-| **Lifetime limit** for `more_relevant` | **1** per apartment | Prevents the same apartment cycling back repeatedly | Later ranking gains appear only on the card; eligibility and qualification changes still re-surface |
 | **Re-surfaced items per batch** | **≤ 2**, counted inside the 5 Qualified slots | Keeps batches focused on new discoveries | Occasionally a re-surfaced item waits for the next batch |
 | Price change on its own | Never a trigger by itself; only through its effect on eligibility, qualification or rank | Avoids "price changed by R$ 50" noise | — |
 
 All values are configuration, applied per profile version, and listed in the decision log. They are tuned with your feedback and are **not** apartment criteria.
+- **No lifetime limit** (removed by your decision): an apartment may re-surface more than once over its lifetime if it meaningfully improves again. The 30-day cooldown and the per-batch limit are the safeguards.
+- Newly eligible and newly Qualified apartments bypass these thresholds (but never for apartments you rejected, O-3).
 
 ### 7.1 Hard constraints
 
@@ -523,7 +525,7 @@ score = Σ weight_i × feature_i
 
 - Features include:
   - beach walking time, when known (strong);
-  - area desirability, when the approved-streets list exists;
+  - **location preference:** preferred streets, once you approve a list (soft; absent list = neutral, never `unknown`);
   - **large bedroom and large living room** (strong soft preferences, O-1);
   - other aesthetic features;
   - professional-representation signal;
@@ -535,12 +537,17 @@ score = Σ weight_i × feature_i
 
 ### 7.4 Decision: location and beach walking time
 
-**Rule (O-4; spec §4.1):** actual **pedestrian routing**, never straight-line distance:
-- **from** the building entrance, or the best available address point for the exact building,
-- **to** a practical public beach access point,
-- strictly **< 5 minutes** on foot.
+**Rules (O-4 and decisions of 2026-12-01; spec §4.1):**
+- **Location eligibility (hard)**, separate from **location preference (soft)**:
+  - (a) the apartment is genuinely in Copacabana;
+  - (b) it is not demonstrably unsuitable under the available evidence.
 
-If reliable routing or a sufficiently precise address is unavailable, the walking time is **unknown**. It is never estimated.
+  The missing preferred-streets list never makes a listing `unknown`.
+- **Beach walking time (hard):**
+  - Measured over an actual **pedestrian route**, never straight-line distance: from the building entrance or best **verified** address point, to a practical public beach access point.
+  - **Estimated walking time = route length ÷ walking speed** (initial default **4.8 km/h = 80 m/min**, configurable). No crossing or traffic-light delays are added.
+  - Passes only if strictly **< 5 minutes**, i.e. route **< 400 m** at the default speed.
+- **Ambiguous or incomplete** address, route or access point → **`unknown`**. Never guessed.
 
 | Option | Pros | Cons |
 |---|---|---|
@@ -548,21 +555,33 @@ If reliable routing or a sufficiently precise address is unavailable, the walkin
 | Public OSM services (Nominatim, public routing demos) per listing | Free | Usage policies forbid heavy or automated use; availability not guaranteed |
 | **Offline pedestrian routing over an OpenStreetMap extract of Copacabana, precomputed per address point** | Deterministic, free, reproducible; no per-listing external calls; route geometry kept as evidence; Copacabana is small enough to precompute fully | Depends on OSM's coverage of building entrances, address points and sidewalks/crossings (O-10); needs ODbL attribution and a data-preparation step |
 
-**Approved (A11): offline OSM-based pedestrian routing, plus your approved-streets list.** Design for the location-data phase:
+**Approved (A11): offline OSM-based pedestrian routing, a sourced neighborhood boundary, and your street lists once provided.** Design for the location-data phase:
 
 1. **Data:** a versioned OSM extract covering Copacabana plus a margin (ODbL). Stored in `geo_*` tables with the extract date.
 2. **Pedestrian network:** walkable ways, sidewalks, footways and pedestrian crossings. Crossings of Avenida Atlântica are modelled only where OSM maps a crossing; no shortcuts are invented.
 3. **Origins:** building entrances (`entrance=*`) when mapped; otherwise the address point of that exact building (house number on the building or address node). Each origin records its type.
 4. **Destinations, "practical public beach access points":** candidate points where the pedestrian network reaches the sand, derived from OSM. The candidate list is **reviewed and approved before use**; it is not assumed complete or correct.
 5. **Routing:** shortest pedestrian path from each origin to its nearest approved access point. Stored per origin: route length, geometry, access point used, data version. The routing tool (a graph library or an offline router) is chosen in the location-data phase. No external routing service is called per listing.
-6. **Time:** route length ÷ an **approved walking pace**. That pace, and whether waiting at signalled crossings is included, is a parameter **awaiting your approval**. Until approved, every walking time is `unknown`. The requirement passes only if time < 300 s.
+6. **Time:** `estimated_seconds = route_length_m ÷ (walking_speed_kmh × 1000 / 3600)`. The default speed is 4.8 km/h, so the pass condition at the default is **`route_length_m < 400`**.
+   - No delays are added, and no rounding is done in the listing's favour.
+   - The speed is a configuration value. Changing it is a protected criteria change (§8.2 rule 7), and every evaluation stores the speed it used.
+   - Until the **beach access points are approved** (criteria refinement, spec Q-C8), there are no routing destinations, so walking time is `unknown`. This is the one remaining dependency for Qualified results (§12.5).
 7. **Matching a listing:** normalized street name + exact house number → origin.
    - Street without a number, an ambiguous match, a building missing from OSM, or a gap in the network → **`unknown`**, with the reason shown.
    - No street-level approximation and no "nearest building" substitution.
    - (A provable lower bound, e.g. "every point on this street is ≥ 5 minutes away", is **not** used, because it is also a form of approximation. It could be added later only with your approval.)
-8. **Evidence on the card:** walking time, method ("pedestrian routing, OSM <date>"), origin type, access point and route length. Or "unknown — <reason>".
-9. **Desirability:** comes only from your approved-streets list (spec Q-C3, deferred). Until then it is `unknown` for every listing. Scout never infers safety or desirability on its own.
-10. A commercial geocoding or routing adapter may be added later only with your approval (cost and terms).
+8. **Evidence on the card:** "**Estimated** walking time: 4 min 10 s, based on a 333 m pedestrian route at an assumed 4.8 km/h; not a measured journey", with origin type, access point and data source ("OSM extract <date>"). Or "unknown — <reason>".
+9. **Location eligibility (a), genuinely in Copacabana:**
+   - The building's origin point is tested against a **neighborhood boundary dataset** recorded with source, licence and date. The dataset is chosen and verified in the location-data phase: official city open data if available and licensed, otherwise the OSM boundary.
+   - Verified inside → pass. Verified outside → fail.
+   - No precise point, or a street-only address on a street that crosses the boundary → `unknown` → Needs verification.
+   - Addresses in **Leme** (officially a separate neighborhood) → `unknown`, pending your decision (spec Q-C3); never silently passed or failed.
+10. **Location eligibility (b), not demonstrably unsuitable:**
+    - Fails only on explicit evidence: a match on your **excluded-streets list** (hard, user-approved, empty until you provide it), or **reliable, cited, objective evidence** stored with its source and reviewed by you before it affects outcomes.
+    - Without such evidence, (b) passes.
+    - Scout never generates safety ratings, never calls an area safe or unsafe, and never infers unsuitability from stereotypes. The < 400 m pedestrian-route requirement independently keeps every Qualified apartment close to the beach.
+11. **Location preference (soft):** your **preferred-streets list**, once provided, adds ranking weight. While it is absent, it contributes nothing (neutral).
+12. A commercial geocoding or routing adapter may be added later only with your approval (cost and terms).
 
 ### 7.5 Criteria status (user decisions of 2026-12-01)
 
@@ -572,11 +591,13 @@ The criteria are defined in `SCOUT_SPEC.md` §4. This table shows how the engine
 |---|---|---|
 | Exactly one bedroom (studios and 2-bedroom excluded) | Hard (H1) | `bedrooms == 1`; studio/conjugado → fail |
 | Minimum 60 m² | Hard (H3) | area ≥ 60 m²; area type recorded; unknown area → unknown |
-| Pedestrian route < 5 min to a practical beach access point | Hard (H11) | §7.4; unknown unless routed from a precise address with an approved pace |
+| Location eligibility: genuinely in Copacabana; not demonstrably unsuitable | Hard (H11 a/b) | §7.4 items 9–10; evaluated from address and evidence; insufficient evidence → Needs verification; Leme → unknown pending decision |
+| Estimated pedestrian walking time < 5 min (route < 400 m at 4.8 km/h) | Hard (H11) | §7.4; labelled as an estimate; ambiguous or incomplete → unknown; needs approved beach access points |
 | Unfurnished / semi-furnished; no pre-furnished living room or bedroom | Hard (H9) | Per-room furnishing from text and photos; unknown if not determinable |
 | Unattractive marble flooring or finishes | **Hard exclusion when clearly identifiable** (H12, O-2) | Confident evidence → fail; marble alone isn't a fail; not assessable → unknown → Needs verification |
 | Large bedroom, large living room | **Soft, strong preference** (O-1) | Raises rank when evidenced; never excludes; never causes Needs verification; no numeric definition (deferred) |
-| Desirable streets | Part of H11 (spec §4.1: hard filter on clearly undesirable areas + strong ranking factor); list deferred | `unknown` until you provide the list. **Consequence:** while this hard component is `unknown`, **no listing can reach Qualified**; strong listings appear only under Needs verification. Providing the list (or deciding how H11 behaves until then) is needed before discovery results can be Qualified; see §12.2 |
+| Preferred streets | **Soft** (location preference) | Ranking boost once you provide the list; absent list = neutral, never `unknown` |
+| Excluded streets | Hard (part of eligibility b) | Fail on match once you provide the list; empty until then |
 | Budget, pets, modern, light, clean | Hard (H10, H8, H5–H7) | Unchanged |
 
 ---
@@ -910,36 +931,36 @@ Additional requirements from the review, and where they are addressed:
 | **O-1** ✅ | A large bedroom and living room are **soft preferences**: they raise ranking, never exclude, never cause Needs verification; no room dimensions invented | Spec §4.3 (H2, H4 reclassified), §4.4; architecture §7.3, §7.5 |
 | **O-2** ✅ | Unattractive marble flooring or finishes are a **hard exclusion when clearly identifiable**; marble alone isn't a fail; not confidently assessable → Needs verification | Spec §4.3 (H12); architecture §7.1, §7.5 |
 | **O-3** ✅ | Apartments you rejected **never re-appear automatically** (price change, repost or duplicate included); only your explicit request reconsiders them; rejection history preserved | Spec §8; architecture §6.4 |
-| **O-4** ✅ | Beach rule: **actual pedestrian routing** from the building entrance or best address point to a practical public beach access point, **strictly < 5 minutes**; otherwise **unknown**, never estimated | Spec §4.1; architecture §7.4 |
+| **O-4** ✅ (refined in §12.3) | Beach rule: **actual pedestrian routing** from the building entrance or best address point to a practical public beach access point, **strictly < 5 minutes**; otherwise **unknown**, never guessed. Refined: estimated time = route length ÷ 4.8 km/h (§12.3) | Spec §4.1; architecture §7.4 |
 | **Clarification** ✅ | Criteria changes in **either direction** (hard ↔ soft), and adding, removing or re-parameterizing hard requirements, need explicit user confirmation; neither Claude nor learning can do it | Spec §7.3; architecture §8.2 rule 7 |
 
-### 12.3 Deferred by decision (clearly not to be invented)
+### 12.3 Blockers resolved (user decisions of 2026-12-01, second round)
+
+| Item | Decision | Where applied |
+|---|---|---|
+| **Location** | Split into **hard eligibility** (genuinely in Copacabana; not demonstrably unsuitable under available evidence) and **soft preference** (preferred streets). The missing streets list is not a universal blocker; insufficient evidence → Needs verification; no invented safety ratings; excluded and preferred streets can be added later | Spec §4.1, H11; architecture §7.3, §7.4 items 9–11, §7.5 |
+| **Walking time** | Pedestrian route length ÷ **4.8 km/h** (configurable); no added delays; strictly < 5 min = route **< 400 m**; labelled as an estimate based on route distance and a speed assumption; ambiguous or incomplete → unknown | Spec §4.1; architecture §7.4 items 6 and 8 |
+| **O-8** | Approved: +15 points, ≥ 3 rank positions, enters the top 5, ≤ 2 re-surfaced per batch, 30-day cooldown; **lifetime limit removed**; newly eligible or Qualified listings bypass the thresholds; all configurable | Architecture §6.4 |
+
+### 12.4 Deferred by decision (not to be invented)
 
 | # | Item | Deferred until | Current behaviour |
 |---|---|---|---|
-| **O-5a** | Approved desirable-streets list (spec Q-C3) | Criteria-refinement step | Desirability `unknown` for every listing. **Important consequence:** desirability is part of hard requirement H11, so while it is `unknown`, no listing can be **Qualified**; strong listings appear only under Needs verification. This needs addressing before discovery results can be Qualified |
-| **O-5b** | Numeric definition of "large" (spec Q-C2) | Criteria-refinement step | Only confident evidence of large rooms adds to ranking; no thresholds |
-| **O-6** | Frontend packaging (single origin on the temporary address) | Joint backend/frontend architecture coordination | Design constraint documented in §9.1.2 |
-| **O-7** | Render Hobby vs Pro workspace plan | **Before deployment.** A comparison of actual requirements (recovery window, team features, limits) and current costs will be prepared then | Design works with either; independent backups are mandatory regardless |
-| **O-9** | Screenshot extraction accuracy testing | You provide real examples **and** explicitly approve the API spending | No evaluation runs |
-| **O-10** | OpenStreetMap coverage of Copacabana (entrances, address points, sidewalks, crossings, beach access) | Location-data phase | Determines how often the walking time is `unknown` |
-| **O-11** | Legal review | **Mandatory before** production collection (Lucrum), any page-snapshot retention, and production data storage in the USA | Lucrum disabled; no snapshots retained; no production deployment |
-| **O-12** | Production launch requirements: custom domain, strong 2FA on all service accounts, dedicated Anthropic API key, legal review | Production launch | Development uses a temporary address and a development-only auth fallback |
+| **CR-1** | Which semi-furnished items outside the kitchen are acceptable (spec Q-C6) | Criteria refinement | Per-room furnishing judged from evidence; unclear cases `unknown` |
+| **CR-2** | A more concrete definition of unattractive marble (spec Q-C7) | Criteria refinement | Hard exclusion only when clearly identifiable; otherwise `unknown` |
+| **CR-3** | Approved practical public beach access points (spec Q-C8) | Criteria refinement. Candidates are prepared from map data in the location-data phase; none are invented | **Until approved, walking time is `unknown` for every listing, so no listing can be Qualified.** This is the only remaining blocker for Qualified results; approving it early is recommended |
+| **CR-4** | Preferred- and excluded-streets lists, and whether Leme addresses can count (spec Q-C3) | Criteria refinement | Preferred: neutral. Excluded: empty. Leme: `unknown` → Needs verification |
+| **CR-5** | Numeric definition of "large" (spec Q-C2) | Criteria refinement | Only confident evidence of large rooms adds to ranking |
+| **O-6** | Frontend packaging (single origin on the temporary address) | Joint backend/frontend coordination | Constraint documented in §9.1.2 |
+| **O-7** | Render Hobby vs Pro workspace plan | Before deployment: a comparison of actual requirements and current costs will be prepared | Design works with either; independent backups mandatory |
+| **O-9** | Screenshot extraction accuracy testing | You provide real examples **and** approve the API spending | No evaluation runs |
+| **O-10** | OpenStreetMap coverage of Copacabana (entrances, address points, sidewalks, crossings, beach access, boundary) | Location-data phase | Determines how often location or walking time is `unknown` |
+| **O-11** | Legal review | **Mandatory before** production collection, page-snapshot retention, and production storage in the USA | Lucrum disabled; no snapshots; no production deployment |
+| **O-12** | Launch requirements: custom domain, strong 2FA on all accounts, dedicated Anthropic API key, legal review | Production launch | Temporary address and development-only auth fallback |
 
-### 12.4 Proposed, not final
+### 12.5 Dependency summary for Qualified results
 
-| # | Item | Status |
-|---|---|---|
-| **O-8** | Re-surfacing parameters: +15 points **and** ≥ 3 rank positions **and** top 5; 30-day cooldown; lifetime limit 1; ≤ 2 re-surfaced per batch (§6.4) | **Proposed initial values**, configurable; to be tuned with your feedback; not permanent decisions |
-
-### 12.5 Remaining questions that need your input when convenient
-
-| # | Question | Effect until answered |
-|---|---|---|
-| **Q-pace** | The **walking pace** used to convert a pedestrian route's length into time, and whether waiting time at signalled crossings (e.g. Avenida Atlântica) is included. This is a hard-requirement parameter, so it needs your explicit approval (O-4 forbids estimating) | Every walking time stays `unknown`, so H11 is `unknown` for all listings |
-| **Q-C6** | Which semi-furnished items are acceptable outside the kitchen (spec) | Per-room furnishing judged from evidence; unclear cases `unknown` |
-| **Q-C7** | What "unattractive" marble means concretely (spec; partly resolved by O-2) | Conservative visual judgement; when in doubt `unknown` |
-| **Beach access points** | Approval of the reviewed list of practical public beach access points, prepared in the location-data phase (§7.4) | Routing destinations not finalized |
+A listing can be **Qualified** only when every hard requirement passes on evidence. With the decisions above, the remaining *systemic* dependency is **CR-3 (approved beach access points)**; everything else is evaluated per listing. Of the location-data work, only the access-point list needs your review; the boundary and routing data are prepared from sourced map data.
 
 ---
 
@@ -964,3 +985,4 @@ Additional requirements from the review, and where they are addressed:
 | 2026-12-01 | Phase 03 architecture proposal created. |
 | 2026-12-01 | Review incorporated. A1–A15 recorded; Render verified (extensions OK; limitations documented: Virginia region, 3/7-day recovery windows, UTC cron); passkey recovery design added (§9.1.1); temporary-address and custom-domain constraints (§9.1.2); US$ 40 spend-cap enforcement (§10.2); re-surfacing rule (§6.4); criteria treated as data, with two wording differences flagged (§7.5); final open questions (§12.2). |
 | 2026-12-01 | Criteria decisions O-1 to O-4 applied (§6.4, §7.1, §7.3–§7.5); criteria protection in both directions (§8.2 rule 7); pedestrian-routing design (§7.4); proposed initial re-surfacing values (O-8); deferred and remaining items listed (§12.2–§12.5). |
+| 2026-12-01 | Blockers resolved: location split into hard eligibility and soft preference (§7.4 items 9–11, §7.5); walking time = route length ÷ 4.8 km/h, < 400 m, labelled as an estimate (§7.4); O-8 approved without the lifetime limit (§6.4); deferred criteria-refinement items CR-1 to CR-5 (§12.4); dependency summary (§12.5). |
